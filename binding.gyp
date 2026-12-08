@@ -62,6 +62,9 @@
           {
             "sources": [
               "src/linux.cc"
+            ],
+            "cflags_cc": [
+              "-fstack-protector-strong"
             ]
           }
         ],
@@ -80,7 +83,8 @@
               "GCC_ENABLE_CPP_EXCEPTIONS": "YES",
               "CLANG_CXX_LANGUAGE_STANDARD": "c++17",
               "OTHER_CPLUSPLUSFLAGS": [
-                "-fblocks"
+                "-fblocks",
+                "-fstack-protector-strong"
               ],
               "GCC_ENABLE_CPP_RTTI": "YES",
               "CLANG_CXX_LIBRARY": "libc++"
