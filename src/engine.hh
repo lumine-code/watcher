@@ -1,6 +1,5 @@
 #pragma once
 #include <napi.h>
-#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -10,7 +9,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 namespace lumine {
@@ -52,25 +50,23 @@ public:
   void changes(Id id, std::vector<Event> events);
   void invalidate(Id id, std::string reason);
   void error(const Source& source, std::string message, std::string code);
-  void shutdown();
+  void shutdown(bool discard = false);
 private:
+  struct Delivery;
   void run();
-  void deliver(Napi::Env env, Napi::Function callback);
-  Napi::ThreadSafeFunction callback;
+  void releaseCallback();
+  std::shared_ptr<Delivery> delivery;
+  // The producer owns the TSFN handle after the thread starts.
+  napi_threadsafe_function callback = nullptr;
   std::thread thread;
   std::unique_ptr<Platform> platform;
   std::mutex commandsMutex;
   std::deque<Command> commands;
+  bool closeQueued = false;
   std::mutex startupMutex;
   std::condition_variable startupCondition;
   bool started = false;
   std::string startupError;
-  std::mutex messagesMutex;
-  std::deque<Message> messages;
-  std::unordered_set<Id> queuedInvalidations, queuedGuards;
-  size_t queuedEvents = 0;
-  bool scheduled = false;
-  std::atomic<bool> stopping{false}, finished{false};
 };
 inline std::string utf8(const fs::path& path) { return path.u8string(); }
 inline bool within(const std::string& path, const std::string& root) {

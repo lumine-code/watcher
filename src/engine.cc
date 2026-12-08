@@ -1,39 +1,172 @@
 #include "engine.hh"
+#include <atomic>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
 
 namespace lumine {
+namespace {
 constexpr size_t MAX_QUEUED_EVENTS = 8192;
-Engine::Engine(Napi::Env env, Napi::Function fn) {
-  callback = Napi::ThreadSafeFunction::New(env, fn, "Lumine filesystem engine", 1, 1);
+
+bool setString(napi_env env, napi_value object, const char* key, std::string_view text) {
+  napi_value value;
+  return napi_create_string_utf8(env, text.data(), text.size(), &value) == napi_ok &&
+         napi_set_named_property(env, object, key, value) == napi_ok;
+}
+
+bool makeMessage(napi_env env, const Message& message, napi_value& object) {
+  napi_value id;
+  if (napi_create_object(env, &object) != napi_ok ||
+      !setString(env, object, "type", message.type) ||
+      napi_create_double(env, static_cast<double>(message.id), &id) != napi_ok ||
+      napi_set_named_property(env, object, "id", id) != napi_ok) return false;
+
+  if (message.type == "changes") {
+    napi_value events;
+    if (napi_create_array_with_length(env, message.events.size(), &events) != napi_ok) return false;
+    for (size_t i = 0; i < message.events.size(); ++i) {
+      const auto& change = message.events[i];
+      napi_value event;
+      if (napi_create_object(env, &event) != napi_ok ||
+          !setString(env, event, "action", change.action) ||
+          !setString(env, event, "path", change.path)) return false;
+      if (change.contentChanged) {
+        napi_value changed;
+        if (napi_get_boolean(env, true, &changed) != napi_ok ||
+            napi_set_named_property(env, event, "contentChanged", changed) != napi_ok) return false;
+      }
+      if (napi_set_element(env, events, static_cast<uint32_t>(i), event) != napi_ok) return false;
+    }
+    return napi_set_named_property(env, object, "events", events) == napi_ok;
+  }
+  if (message.type == "invalidate") return setString(env, object, "reason", message.reason);
+  if (message.type == "error" || message.type == "engineError") {
+    napi_value error;
+    return napi_create_object(env, &error) == napi_ok &&
+           setString(env, error, "message", message.message) &&
+           setString(env, error, "code", message.code) &&
+           setString(env, error, "path", message.path) &&
+           setString(env, error, "backend", backendName()) &&
+           napi_set_named_property(env, object, "error", error) == napi_ok;
+  }
+  return true;
+}
+
+bool reportException(napi_env env) {
+  // Node-API 8 can return napi_pending_exception during termination even
+  // when there is no exception value to forward to uncaughtException.
+  bool pending = false;
+  napi_value error;
+  return napi_is_exception_pending(env, &pending) == napi_ok && pending &&
+         napi_get_and_clear_last_exception(env, &error) == napi_ok &&
+         napi_fatal_exception(env, error) == napi_ok;
+}
+}
+
+struct Engine::Delivery {
+  std::mutex mutex;
+  std::deque<Message> messages;
+  std::unordered_set<Id> queuedInvalidations, queuedGuards;
+  size_t queuedEvents = 0;
+  bool scheduled = false;
+  std::atomic<bool> discarded{false};
+
+  void clear() {
+    messages.clear();
+    queuedInvalidations.clear();
+    queuedGuards.clear();
+    queuedEvents = 0;
+    scheduled = false;
+  }
+
+  static void callJs(napi_env env, napi_value fn, void* context, void*) {
+    if (!env || !fn) return;
+    auto& delivery = *static_cast<Delivery*>(context);
+    std::deque<Message> batch;
+    {
+      std::lock_guard<std::mutex> lock(delivery.mutex);
+      if (delivery.discarded) return;
+      batch.swap(delivery.messages);
+      delivery.clear();
+    }
+
+    napi_value receiver;
+    if (napi_get_undefined(env, &receiver) != napi_ok) return;
+    for (const auto& message : batch) {
+      // Check without allocating a JS object. Node can stop allowing JS before
+      // cleanup hooks run, while the TSFN still supplies an env and callback.
+      bool same;
+      if (delivery.discarded || napi_strict_equals(env, fn, fn, &same) != napi_ok) return;
+      napi_value object;
+      if ((!makeMessage(env, message, object) ||
+           napi_call_function(env, receiver, fn, 1, &object, nullptr) != napi_ok) &&
+          !reportException(env)) return;
+    }
+  }
+};
+
+Engine::Engine(Napi::Env env, Napi::Function fn) : delivery(std::make_shared<Delivery>()) {
+  // The TSFN can drain after the Engine has been destroyed. Its finalizer
+  // keeps the queue alive independently, with no allocation per wakeup.
+  auto retained = std::make_unique<std::shared_ptr<Delivery>>(delivery);
+  auto finalize = [](napi_env, void* data, void*) { delete static_cast<std::shared_ptr<Delivery>*>(data); };
+  auto name = Napi::String::New(env, "Lumine filesystem engine");
+  if (napi_create_threadsafe_function(env, fn, nullptr, name, 1, 1, retained.get(), finalize,
+                                      delivery.get(), Delivery::callJs, &callback) != napi_ok) {
+    throw std::runtime_error("Cannot create filesystem engine callback");
+  }
+  retained.release();
   try { thread = std::thread([this] { run(); }); }
-  catch (...) { callback.Release(); throw; }
+  catch (...) { releaseCallback(); throw; }
   std::unique_lock<std::mutex> lock(startupMutex);
   startupCondition.wait(lock, [this] { return started; });
   if (!startupError.empty()) { thread.join(); throw std::runtime_error(startupError); }
 }
-Engine::~Engine() { shutdown(); }
+Engine::~Engine() { shutdown(true); }
 void Engine::enqueue(Command command) {
   // Wakeup handles are owned by the platform. Keep the final platform release
   // mutually exclusive with a producer queuing work and waking its thread.
   std::lock_guard<std::mutex> lock(commandsMutex);
-  if (finished.load()) return;
+  if (!platform || delivery->discarded) return;
+  if (command.type == Command::Close && closeQueued) return;
   commands.push_back(std::move(command));
+  if (commands.back().type == Command::Close) closeQueued = true;
   platform->wake();
 }
-void Engine::shutdown() {
-  if (thread.joinable()) { enqueue({Command::Close, {0, "", false}}); thread.join(); }
+void Engine::shutdown(bool discard) {
+  if (discard) {
+    bool wasDiscarded;
+    {
+      std::lock_guard<std::mutex> lock(delivery->mutex);
+      wasDiscarded = delivery->discarded.exchange(true);
+      delivery->clear();
+    }
+    if (!wasDiscarded) {
+      std::lock_guard<std::mutex> lock(commandsMutex);
+      commands.clear();
+      if (platform) platform->wake();
+    }
+  } else if (thread.joinable()) enqueue({Command::Close, {0, "", false}});
+  if (thread.joinable()) thread.join();
+}
+void Engine::releaseCallback() {
+  // A release is the producer's final operation on the handle.
+  if (callback) napi_release_threadsafe_function(std::exchange(callback, nullptr), napi_tsfn_release);
 }
 void Engine::run() {
   try { platform = createPlatform(*this); }
   catch (const std::exception& error) { startupError = error.what(); }
   { std::lock_guard<std::mutex> lock(startupMutex); started = true; }
   startupCondition.notify_one();
-  if (!startupError.empty()) { finished = true; callback.Release(); return; }
+  if (!startupError.empty()) { releaseCallback(); return; }
+  bool stopping = false;
   try {
     while (true) {
       std::deque<Command> batch;
       { std::lock_guard<std::mutex> lock(commandsMutex); batch.swap(commands); }
       for (const auto& command : batch) {
+        if (delivery->discarded) break;
         if (command.type == Command::Close) { stopping = true; platform->removeAll(); }
         else if (command.type == Command::Unwatch) platform->remove(command.source.id);
         else if (stopping) {
@@ -51,6 +184,10 @@ void Engine::run() {
           }
         }
       }
+      if (delivery->discarded && !stopping) {
+        stopping = true;
+        platform->removeAll();
+      }
       if (stopping && platform->empty()) break;
       platform->pump();
     }
@@ -61,67 +198,50 @@ void Engine::run() {
   }
   {
     std::lock_guard<std::mutex> lock(commandsMutex);
-    finished = true;
+    commands.clear();
     platform.reset();
   }
   emit({"engineClosed"});
-  callback.Release();
+  releaseCallback();
 }
 void Engine::emit(Message message) {
-  bool schedule = false;
-  {
-    std::lock_guard<std::mutex> lock(messagesMutex);
-    // Once a source is invalid, more activity adds no information until JS has
-    // consumed the invalidation and started reconciliation. This also bounds a
-    // sustained stream of kernel-overflow notifications while JS is stalled.
-    if ((message.type == "changes" || message.type == "invalidate" || message.type == "guard") && queuedInvalidations.count(message.id)) return;
-    if (message.type == "guard" && queuedGuards.count(message.id)) return;
-    if (message.type == "changes" && queuedEvents + message.events.size() > MAX_QUEUED_EVENTS) {
-      // Lifecycle messages survive overflow; every lost batch invalidates its source.
-      std::map<Id, bool> lost;
-      lost[message.id] = true;
-      for (auto it = messages.begin(); it != messages.end();) {
-        if (it->type == "changes") { lost[it->id] = true; it = messages.erase(it); }
-        else ++it;
-      }
-      queuedEvents = 0;
-      for (const auto& item : lost) {
-        if (queuedInvalidations.insert(item.first).second) messages.push_back({"invalidate", item.first, {}, "queue-overflow"});
-      }
-    } else {
-      if (message.type == "invalidate") queuedInvalidations.insert(message.id);
-      else if (message.type == "guard") queuedGuards.insert(message.id);
-      queuedEvents += message.events.size(); messages.push_back(std::move(message));
+  auto& queue = *delivery;
+  std::lock_guard<std::mutex> lock(queue.mutex);
+  if (queue.discarded) return;
+  // Once a source is invalid, more activity adds no information until JS has
+  // consumed the invalidation and started reconciliation. This also bounds a
+  // sustained stream of kernel-overflow notifications while JS is stalled.
+  if ((message.type == "changes" || message.type == "invalidate" || message.type == "guard") && queue.queuedInvalidations.count(message.id)) return;
+  if (message.type == "guard" && queue.queuedGuards.count(message.id)) return;
+  if (message.type == "changes" && queue.queuedEvents + message.events.size() > MAX_QUEUED_EVENTS) {
+    // Lifecycle messages survive overflow; every lost batch invalidates its source.
+    std::map<Id, bool> lost;
+    lost[message.id] = true;
+    for (auto it = queue.messages.begin(); it != queue.messages.end();) {
+      if (it->type == "changes") { lost[it->id] = true; it = queue.messages.erase(it); }
+      else ++it;
     }
-    if (!scheduled) { scheduled = true; schedule = true; }
+    queue.queuedEvents = 0;
+    for (const auto& item : lost) {
+      if (queue.queuedInvalidations.insert(item.first).second) queue.messages.push_back({"invalidate", item.first, {}, "queue-overflow"});
+    }
+  } else {
+    if (message.type == "invalidate") queue.queuedInvalidations.insert(message.id);
+    else if (message.type == "guard") queue.queuedGuards.insert(message.id);
+    queue.queuedEvents += message.events.size();
+    queue.messages.push_back(std::move(message));
   }
-  if (schedule) callback.NonBlockingCall([this](Napi::Env env, Napi::Function fn) { if (env) deliver(env, fn); });
-}
-void Engine::deliver(Napi::Env env, Napi::Function fn) {
-  std::deque<Message> batch;
-  { std::lock_guard<std::mutex> lock(messagesMutex); batch.swap(messages); queuedInvalidations.clear(); queuedGuards.clear(); queuedEvents = 0; scheduled = false; }
-  for (const auto& message : batch) {
-    auto object = Napi::Object::New(env);
-    object.Set("type", message.type);
-    object.Set("id", Napi::Number::New(env, static_cast<double>(message.id)));
-    if (message.type == "changes") {
-      auto events = Napi::Array::New(env, message.events.size());
-      for (size_t i = 0; i < message.events.size(); ++i) {
-        auto event = Napi::Object::New(env);
-        event.Set("action", message.events[i].action); event.Set("path", message.events[i].path);
-        if (message.events[i].contentChanged) event.Set("contentChanged", true);
-        events.Set(static_cast<uint32_t>(i), event);
-      }
-      object.Set("events", events);
-    } else if (message.type == "invalidate") object.Set("reason", message.reason);
-    else if (message.type == "error" || message.type == "engineError") {
-      auto error = Napi::Object::New(env);
-      error.Set("message", message.message); error.Set("code", message.code);
-      error.Set("path", message.path); error.Set("backend", backendName()); object.Set("error", error);
-    }
-    try { fn.Call({object}); }
-    catch (const Napi::Error& error) { napi_fatal_exception(env, error.Value()); }
-    if (env.IsExceptionPending()) { auto error = env.GetAndClearPendingException(); napi_fatal_exception(env, error.Value()); }
+
+  if (queue.scheduled) return;
+  const auto status = napi_call_threadsafe_function(callback, nullptr, napi_tsfn_nonblocking);
+  if (status == napi_ok || status == napi_queue_full) {
+    // A full TSFN already has a wakeup that will drain this queue.
+    queue.scheduled = true;
+  } else {
+    // napi_closing consumes the producer's participation. No release follows.
+    if (status == napi_closing) callback = nullptr;
+    queue.discarded = true;
+    queue.clear();
   }
 }
 void Engine::ready(Id id) { emit({"ready", id}); }
@@ -137,21 +257,30 @@ public:
   }
   explicit NativeEngine(const Napi::CallbackInfo& info) : Napi::ObjectWrap<NativeEngine>(info) {
     if (info.Length() != 1 || !info[0].IsFunction()) throw Napi::TypeError::New(info.Env(), "Expected a callback");
-    try { engine = std::make_unique<Engine>(info.Env(), info[0].As<Napi::Function>()); }
+    try {
+      engine = std::make_unique<Engine>(info.Env(), info[0].As<Napi::Function>());
+      Ref();
+      if (napi_add_env_cleanup_hook(info.Env(), cleanup, this) != napi_ok) {
+        throw std::runtime_error("Cannot register filesystem engine cleanup");
+      }
+      cleanupRegistered = true;
+    }
     catch (const std::exception& failure) {
       auto error = Napi::Error::New(info.Env(), failure.what());
       error.Value().Set("code", "ERR_WATCH_ENGINE");
       throw error;
     }
-    napi_add_env_cleanup_hook(info.Env(), cleanup, this);
-    Ref();
   }
-  ~NativeEngine() override { if (!cleaned) napi_remove_env_cleanup_hook(Env(), cleanup, this); }
+  ~NativeEngine() override { if (cleanupRegistered) napi_remove_env_cleanup_hook(Env(), cleanup, this); }
 private:
   std::unique_ptr<Engine> engine;
-  bool cleaned = false;
+  bool cleanupRegistered = false;
   bool released = false;
-  static void cleanup(void* data) { auto self = static_cast<NativeEngine*>(data); self->cleaned = true; self->engine->shutdown(); }
+  static void cleanup(void* data) {
+    auto self = static_cast<NativeEngine*>(data);
+    self->cleanupRegistered = false;
+    self->engine->shutdown(true);
+  }
   void watch(const Napi::CallbackInfo& info) {
     if (info.Length() != 4 || !info[0].IsNumber() || !info[1].IsString() || !info[2].IsBoolean() || !info[3].IsBoolean()) throw Napi::TypeError::New(info.Env(), "Expected an id, path, recursive flag and guard flag");
     engine->enqueue({Command::Watch, {static_cast<Id>(info[0].As<Napi::Number>().Int64Value()), info[1].As<Napi::String>().Utf8Value(), info[2].As<Napi::Boolean>().Value(), info[3].As<Napi::Boolean>().Value()}});
