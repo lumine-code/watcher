@@ -50,7 +50,7 @@ await engine.close();
 
 The callback receives `{type: 'changes', events: [{action, path}]}`, with actions `created`, `updated`, and `deleted`; `{type: 'invalidate', reason}`; or `{type: 'error', error: {message, code, path, backend}}`. Notifications describe observed activity and may coalesce; they are not a complete transaction history. Rename is represented by activity at the old and new names. A consumer must reread current state after invalidation. An inotify kernel overflow closes affected sources so their owner can rebuild descriptor coverage; terminal native errors also close their source.
 
-On Linux, inotify may miss changes made by another client on a network filesystem even when the local watch is ready.
+On Linux, replacing a watched descendant directory may emit `directory-replaced` after recursive coverage is restored. Reread the source tree to account for descendants whose individual changes may be missing. Inotify may miss changes made by another client on a network filesystem even when the local watch is ready.
 
 An updated event may also carry `contentChanged: true`, a hint to reread content even when size and modification time were restored. On macOS a permissions change coalesced with a retained modification flag can conservatively carry this hint too; access-time-only reads with stable status metadata do not. Consumers must compare the reread content before acting on a content hint.
 
