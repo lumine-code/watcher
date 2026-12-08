@@ -7,6 +7,20 @@
 #include <unordered_map>
 
 namespace lumine {
+namespace {
+fs::path extendedLengthPath(fs::path path) {
+  // The JS wrapper resolves relative components before handing us the path.
+  // MAX_PATH includes the terminating NUL.
+  if (path.native().size() < MAX_PATH || !path.is_absolute()) return path;
+  path.make_preferred();
+  const auto& value = path.native();
+  if (value.compare(0, 4, LR"(\\?\)") == 0 ||
+      value.compare(0, 4, LR"(\\.\)") == 0) return path;
+  if (value.compare(0, 2, LR"(\\)") == 0) return LR"(\\?\UNC\)" + value.substr(2);
+  return LR"(\\?\)" + value;
+}
+}
+
 class Windows : public Platform {
   struct Subscription {
     Windows* owner;
@@ -25,15 +39,19 @@ public:
   }
   ~Windows() override { CloseHandle(ownerThread); }
   void add(const Source& source) override {
-    auto status = fs::status(fs::u8path(source.path));
-    if (!fs::exists(status)) throw fs::filesystem_error("Directory does not exist", fs::u8path(source.path), std::make_error_code(std::errc::no_such_file_or_directory));
-    if (!fs::is_directory(status)) throw fs::filesystem_error("Expected a directory", fs::u8path(source.path), std::make_error_code(std::errc::not_a_directory));
+    const auto path = fs::u8path(source.path);
+    const auto nativePath = extendedLengthPath(path);
+    std::error_code statusError;
+    const auto status = fs::status(nativePath, statusError);
+    if (statusError && !fs::status_known(status)) throw fs::filesystem_error("status", path, statusError);
+    if (!fs::exists(status)) throw fs::filesystem_error("Directory does not exist", path, std::make_error_code(std::errc::no_such_file_or_directory));
+    if (!fs::is_directory(status)) throw fs::filesystem_error("Expected a directory", path, std::make_error_code(std::errc::not_a_directory));
     auto sub = std::make_shared<Subscription>();
     sub->source = source;
     sub->owner = this;
     sub->overlapped.hEvent = sub.get();
-    sub->directory = CreateFileW(fs::u8path(source.path).c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-    if (sub->directory == INVALID_HANDLE_VALUE) throw fs::filesystem_error("Cannot open directory", fs::u8path(source.path), std::error_code(GetLastError(), std::system_category()));
+    sub->directory = CreateFileW(nativePath.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+    if (sub->directory == INVALID_HANDLE_VALUE) throw fs::filesystem_error("Cannot open directory", path, std::error_code(GetLastError(), std::system_category()));
     sources.emplace(source.id, sub);
     if (arm(sub)) engine.ready(source.id);
   }
