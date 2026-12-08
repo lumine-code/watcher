@@ -18,6 +18,8 @@ A Node-API library maintained by lumine-code, derived from the Parcel watcher pr
 
 Install this repository at an immutable Git commit. Installation compiles the addon using node-gyp; Node.js 24 or newer and a working native build toolchain are required.
 
+When using npm 12, allow the Git dependency with `allow-git` and approve its exact Git selector in the consuming project's `allowScripts` so its build script runs.
+
 ## Usage
 
 ```js
@@ -47,6 +49,8 @@ await engine.close();
 `ready` resolves after the OS source is armed. `dispose()` is synchronous and idempotent, suppresses queued delivery immediately, and rejects unresolved readiness with `AbortError`. `closed` resolves after native resources and pending callbacks have been released. `engine.close()` cancels all sources, waits for native cleanup and is idempotent. Explicitly close each engine when its owner is destroyed.
 
 The callback receives `{type: 'changes', events: [{action, path}]}`, with actions `created`, `updated`, and `deleted`; `{type: 'invalidate', reason}`; or `{type: 'error', error: {message, code, path, backend}}`. Notifications describe observed activity and may coalesce; they are not a complete transaction history. Rename is represented by activity at the old and new names. A consumer must reread current state after invalidation. An inotify kernel overflow closes affected sources so their owner can rebuild descriptor coverage; terminal native errors also close their source.
+
+On Linux, inotify may miss changes made by another client on a network filesystem even when the local watch is ready.
 
 An updated event may also carry `contentChanged: true`, a hint to reread content even when size and modification time were restored. On macOS a permissions change coalesced with a retained modification flag can conservatively carry this hint too; access-time-only reads with stable status metadata do not. Consumers must compare the reread content before acting on a content hint.
 
