@@ -1,6 +1,7 @@
 #include <CoreServices/CoreServices.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/attr.h>
 #include <sys/stat.h>
 #include <sys/event.h>
 #include <unordered_map>
@@ -275,6 +276,34 @@ private:
     }
   }
 
+  static bool existsAtSpelling(const fs::path& path, fs::file_status status) {
+    // The old spelling can still resolve after a case-only rename. Retrieve
+    // the stored path without registering as a reader when the entry is a FIFO.
+    if (fs::is_fifo(status)) {
+      struct attrlist attributes{};
+      attributes.bitmapcount = ATTR_BIT_MAP_COUNT;
+      attributes.commonattr = ATTR_CMN_FULLPATH;
+      struct {
+        uint32_t length;
+        attrreference_t reference;
+        char path[PATH_MAX];
+      } actual{};
+      if (getattrlist(path.c_str(), &attributes, &actual, sizeof(actual), FSOPT_NOFOLLOW) != 0) return true;
+      const auto length = actual.reference.attr_length;
+      if (actual.reference.attr_dataoffset != static_cast<int32_t>(sizeof(attrreference_t)) ||
+          length == 0 || length > sizeof(actual.path) || actual.path[length - 1] != '\0') return true;
+      return path == fs::path(actual.path);
+    }
+
+    // The entry can be replaced by a FIFO after symlink_status.
+    int fd = open(path.c_str(), O_EVTONLY | O_SYMLINK | O_NONBLOCK);
+    if (fd < 0) return true;
+    char actual[PATH_MAX];
+    int result = fcntl(fd, F_GETPATH, actual);
+    close(fd);
+    return result != 0 || path == fs::path(actual);
+  }
+
   void process(Subscription& sub, size_t count, char** paths, const FSEventStreamEventFlags flags[]) {
     std::vector<Event> events;
     for (size_t i = 0; i < count; ++i) {
@@ -298,16 +327,7 @@ private:
         std::error_code error;
         auto status = fs::symlink_status(path, error);
         bool exists = fs::exists(status);
-        // On case-insensitive volumes the old spelling still resolves after a
-        // case-only rename. F_GETPATH returns the actual spelling of the entry.
-        if (exists && renamed) {
-          int fd = open(path.c_str(), O_EVTONLY | O_SYMLINK);
-          if (fd >= 0) {
-            char actual[PATH_MAX];
-            if (fcntl(fd, F_GETPATH, actual) == 0) exists = path == fs::path(actual);
-            close(fd);
-          }
-        }
+        if (exists && renamed) exists = existsAtSpelling(path, status);
         action = !exists ? "deleted" : sub.seen.count(lexical) ? "updated" : "created";
       } else if (created) action = sub.seen.count(lexical) ? "updated" : "created";
       else if (removed) action = "deleted";
