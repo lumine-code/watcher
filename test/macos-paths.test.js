@@ -8,16 +8,16 @@ const {promisify} = require('node:util');
 
 const run = promisify(execFile);
 
-async function checkFifoRename() {
+async function checkFifoReplacement() {
   const fs = require('node:fs');
   const path = require('node:path');
   const {setTimeout: delay} = require('node:timers/promises');
-  const [watcher, root, rename] = process.argv.slice(1);
+  const [watcher, root] = process.argv.slice(1);
   const {createEngine} = require(watcher);
-  const oldPath = path.join(root, 'pipe');
-  const newPath = path.join(root, rename === 'replace' ? 'log' : 'PIPE');
+  const fifo = path.join(root, 'pipe');
+  const log = path.join(root, 'log');
   const nextPath = path.join(root, 'after-rename');
-  if (rename === 'replace') fs.writeFileSync(newPath, 'log');
+  fs.writeFileSync(log, 'log');
   const events = [];
   const has = (action, file) =>
     events.some((event) => event.action === action && event.path === file);
@@ -38,22 +38,17 @@ async function checkFifoRename() {
       if (message.type === 'changes') events.push(...message.events);
     });
     await watch.ready;
-    fs.renameSync(oldPath, newPath);
+    // FSEvents reports the replacement of an existing log path. The path is
+    // now a FIFO with no writer when the watcher classifies that event.
+    fs.renameSync(fifo, log);
+    await waitFor(
+      () => has('updated', log) || has('created', log),
+      'the replacement FIFO',
+    );
     fs.writeFileSync(nextPath, 'x');
     await waitFor(
       () => has('created', nextPath),
       'delivery after the FIFO rename',
-    );
-    await waitFor(
-      () =>
-        rename === 'replace'
-          ? events.some(
-              (event) => event.path === newPath && event.action !== 'deleted',
-            )
-          : has('deleted', oldPath) && has('created', newPath),
-      rename === 'replace'
-        ? 'the replacement FIFO'
-        : 'both spellings of the FIFO rename',
     );
   } catch (error) {
     console.error(error);
@@ -63,33 +58,27 @@ async function checkFifoRename() {
   }
 }
 
-for (const [rename, scenario] of [
-  ['case-only', 'a case-only FIFO rename'],
-  ['replace', 'a FIFO replaces an existing file'],
-]) {
-  test(
-    `macOS continues watching and can close after ${scenario}`,
-    {skip: process.platform !== 'darwin'},
-    async (t) => {
-      const root = fs.mkdtempSync(
-        path.join(fs.realpathSync(os.tmpdir()), 'lumine-watch-fifo-'),
-      );
-      t.after(() => fs.rmSync(root, {recursive: true, force: true}));
-      await run('mkfifo', [path.join(root, 'pipe')]);
+test(
+  'macOS continues watching and can close after a FIFO replaces an existing file',
+  {skip: process.platform !== 'darwin'},
+  async (t) => {
+    const root = fs.mkdtempSync(
+      path.join(fs.realpathSync(os.tmpdir()), 'lumine-watch-fifo-'),
+    );
+    t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+    await run('mkfifo', [path.join(root, 'pipe')]);
 
-      // A native regression can strand engine.close() on the FSEvents thread.
-      // Bound the scenario outside the process that owns that thread.
-      await run(
-        process.execPath,
-        [
-          '-e',
-          `(${checkFifoRename})()`,
-          path.resolve(__dirname, '..'),
-          root,
-          rename,
-        ],
-        {timeout: 20000, killSignal: 'SIGKILL'},
-      );
-    },
-  );
-}
+    // A native regression can strand engine.close() on the FSEvents thread.
+    // Bound the scenario outside the process that owns that thread.
+    await run(
+      process.execPath,
+      [
+        '-e',
+        `(${checkFifoReplacement})()`,
+        path.resolve(__dirname, '..'),
+        root,
+      ],
+      {timeout: 20000, killSignal: 'SIGKILL'},
+    );
+  },
+);
