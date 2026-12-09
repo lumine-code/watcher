@@ -1,7 +1,6 @@
 #include <CoreServices/CoreServices.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <sys/attr.h>
 #include <sys/stat.h>
 #include <sys/event.h>
 #include <unordered_map>
@@ -277,22 +276,17 @@ private:
   }
 
   static bool existsAtSpelling(const fs::path& path, fs::file_status status) {
-    // The old spelling can still resolve after a case-only rename. Retrieve
-    // the stored path without registering as a reader when the entry is a FIFO.
+    // Both spellings can resolve to the same FIFO after a case-only rename.
+    // Read the stored directory entry without opening the pipe.
     if (fs::is_fifo(status)) {
-      struct attrlist attributes{};
-      attributes.bitmapcount = ATTR_BIT_MAP_COUNT;
-      attributes.commonattr = ATTR_CMN_FULLPATH;
-      struct {
-        uint32_t length;
-        attrreference_t reference;
-        char path[PATH_MAX];
-      } actual{};
-      if (getattrlist(path.c_str(), &attributes, &actual, sizeof(actual), FSOPT_NOFOLLOW) != 0) return true;
-      const auto length = actual.reference.attr_length;
-      if (actual.reference.attr_dataoffset != static_cast<int32_t>(sizeof(attrreference_t)) ||
-          length == 0 || length > sizeof(actual.path) || actual.path[length - 1] != '\0') return true;
-      return path == fs::path(actual.path);
+      const auto name = path.filename();
+      std::error_code error;
+      for (fs::directory_iterator entry(path.parent_path(), error), end;
+           !error && entry != end; entry.increment(error)) {
+        if (entry->path().filename() == name) return true;
+      }
+      // An unreadable parent cannot disprove the successful symlink_status.
+      return static_cast<bool>(error);
     }
 
     // The entry can be replaced by a FIFO after symlink_status.
