@@ -12,12 +12,18 @@ function option(name, fallback) {
 const editor = option('--editor');
 if (!editor) throw new Error('Pass --editor with an editor source checkout.');
 const editorRoot = path.resolve(editor);
-const FileWatchWorker = require(path.join(editorRoot, 'src/file-watch-worker'));
-const FileWatchService = require(
-  path.join(editorRoot, 'src/file-watch-service'),
+const FileWatchWorker = require(
+  path.join(editorRoot, 'src/platform/file-watch/worker'),
 );
-const FileWatchClient = require(path.join(editorRoot, 'src/file-watch-client'));
-const {VERSION} = require(path.join(editorRoot, 'src/file-watch-protocol'));
+const FileWatchService = require(
+  path.join(editorRoot, 'src/platform/file-watch/service'),
+);
+const FileWatchClient = require(
+  path.join(editorRoot, 'src/platform/file-watch/client'),
+);
+const {VERSION} = require(
+  path.join(editorRoot, 'src/platform/file-watch/protocol'),
+);
 const iterations = Number(option('--iterations', 8));
 if (!Number.isSafeInteger(iterations) || iterations < 1)
   throw new Error('iterations must be positive');
@@ -178,7 +184,7 @@ async function main() {
     spawnWorker: ({generation}) => {
       if (!realChild) return new NativeChild(generation);
       const child = fork(
-        path.join(editorRoot, 'src/file-watch-worker-bootstrap'),
+        path.join(editorRoot, 'src/platform/file-watch/worker-bootstrap'),
         [],
         {
           env: {
