@@ -1,8 +1,10 @@
 'use strict';
 const fs = require('node:fs');
+const assert = require('node:assert/strict');
 const os = require('node:os');
 const path = require('node:path');
 const {EventEmitter} = require('node:events');
+const {createRequire} = require('node:module');
 const {execFileSync, fork} = require('node:child_process');
 
 function option(name, fallback) {
@@ -171,34 +173,21 @@ async function main() {
     path.join(os.tmpdir(), 'editor-watch-replay-'),
   );
   const root = fs.realpathSync.native(unresolvedRoot);
-  const moduleRoot = path.join(root, '.native-modules');
-  if (realChild) {
-    fs.mkdirSync(path.join(moduleRoot, '@lumine-code'), {recursive: true});
-    fs.symlinkSync(
-      path.resolve(__dirname, '..'),
-      path.join(moduleRoot, '@lumine-code', 'watcher'),
-      process.platform === 'win32' ? 'junction' : 'dir',
-    );
-  }
+  const bootstrap = path.join(root, 'file-watch', 'worker-bootstrap.js');
   const service = new FileWatchService({
     spawnWorker: ({generation}) => {
       if (!realChild) return new NativeChild(generation);
-      const child = fork(
-        path.join(editorRoot, 'src/platform/file-watch/worker-bootstrap'),
-        [],
-        {
-          env: {
-            ...process.env,
-            NODE_PATH: moduleRoot,
-            ELECTRON_RUN_AS_NODE: '1',
-            ELECTRON_NO_ATTACH_CONSOLE: '1',
-            LUMINE_FILE_WATCH_GENERATION: String(generation),
-          },
-          execArgv: [],
-          silent: true,
-          windowsHide: true,
+      const child = fork(bootstrap, [], {
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '1',
+          ELECTRON_NO_ATTACH_CONSOLE: '1',
+          LUMINE_FILE_WATCH_GENERATION: String(generation),
         },
-      );
+        execArgv: [],
+        silent: true,
+        windowsHide: true,
+      });
       child.on('message', (message) => record({bootstrap: message}));
       child.stderr.on('data', (data) =>
         record({bootstrapStderr: data.toString()}),
@@ -209,6 +198,40 @@ async function main() {
   const application = service.createClient('application');
   let client;
   try {
+    if (realChild) {
+      // NODE_PATH loses to a watcher's installed copy in an editor checkout.
+      // Run the bootstrap with an isolated, verified local dependency.
+      const platformRoot = path.join(editorRoot, 'src/platform');
+      fs.cpSync(
+        path.join(platformRoot, 'file-watch'),
+        path.dirname(bootstrap),
+        {recursive: true},
+      );
+      const compatibility = 'electron-rm-sync-compatibility.js';
+      fs.copyFileSync(
+        path.join(platformRoot, compatibility),
+        path.join(root, compatibility),
+      );
+      // Never put a directory junction to a checkout in a tree that gets
+      // recursively removed by Electron. Use the same entry points as npm.
+      const local = path.join(root, 'node_modules', '@lumine-code', 'watcher');
+      fs.mkdirSync(path.join(local, 'build/Release'), {recursive: true});
+      for (const file of [
+        'package.json',
+        'index.js',
+        'wrapper.js',
+        'build/Release/watcher.node',
+      ]) {
+        fs.copyFileSync(
+          path.resolve(__dirname, '..', file),
+          path.join(local, file),
+        );
+      }
+      assert.equal(
+        createRequire(bootstrap).resolve('@lumine-code/watcher'),
+        path.join(local, 'index.js'),
+      );
+    }
     const profile = path.join(unresolvedRoot, 'profile');
     fs.mkdirSync(profile);
     const config = path.join(profile, 'config');
@@ -219,6 +242,21 @@ async function main() {
     );
     const tree = application.watchDirectory(root, {recursive: true});
     await Promise.all([stable.ready, stableMissing.ready, tree.ready]);
+    // Saving through a temporary file must not make an open document
+    // disappear and reappear. Check the events exposed by both subscriptions.
+    const saved = [];
+    const entries = [];
+    const temporary = path.join(profile, 'next');
+    stable.onDidChange((batch) => saved.push(...batch));
+    tree.onDidChange((batch) => {
+      entries.push(...batch.filter((event) => event.path === config));
+    });
+    for (let i = 0; i < 32; ++i) {
+      fs.writeFileSync(temporary, 'revision-' + i);
+      fs.renameSync(temporary, config);
+    }
+    await until(() => saved.length && entries.length, 'atomic saves');
+    assert.equal(fs.readFileSync(config, 'utf8'), 'revision-31');
     for (let iteration = 0; iteration < iterations; ++iteration) {
       client = rendererClient(service, `renderer-${iteration}`);
       const directory = path.join(root, `case-${iteration}`);
@@ -280,9 +318,19 @@ async function main() {
       );
       await client.close();
       client = null;
-      fs.rmSync(directory, {recursive: true, force: true});
+      await fs.promises.rm(directory, {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+      });
       console.log(
         `persistent service iteration ${iteration + 1}/${iterations} passed`,
+      );
+    }
+    for (const events of [saved, entries]) {
+      assert.ok(
+        events.every((event) => event.action === 'updated'),
+        JSON.stringify(events),
       );
     }
   } catch (error) {
@@ -308,7 +356,7 @@ async function main() {
     await application.close();
     await service.close();
     for (const timer of ackTimers) clearTimeout(timer);
-    fs.rmSync(root, {recursive: true, force: true});
+    await fs.promises.rm(root, {recursive: true, force: true, maxRetries: 3});
   }
 }
 main().catch((error) => {
