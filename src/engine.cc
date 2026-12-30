@@ -3,6 +3,7 @@
 #include <atomic>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -67,54 +68,84 @@ bool reportException(napi_env env) {
 }
 
 struct Engine::Delivery {
+  struct Pending {
+    size_t count = 0;
+    size_t lastBatch = 0;
+  };
   std::mutex mutex;
   std::deque<Message> messages;
-  std::unordered_set<Id> queuedInvalidations, queuedGuards;
+  std::unordered_map<Id, Pending> pending;
+  std::unordered_map<Id, size_t> queuedInvalidations;
+  std::unordered_set<Id> queuedGuards;
   size_t queuedEvents = 0;
   bool scheduled = false;
   std::atomic<bool> discarded{false};
 
   void clear() {
     messages.clear();
+    pending.clear();
     queuedInvalidations.clear();
     queuedGuards.clear();
     queuedEvents = 0;
     scheduled = false;
   }
 
-  void overflow(Id id) {
-    // Replace lost work at its original position, before any subsequent
-    // close. Compact once, even with lifecycle messages between batches.
-    for (auto& pending : messages) {
-      if (pending.type == "changes" && queuedInvalidations.insert(pending.id).second)
-        pending = {"invalidate", pending.id, {}, "queue-overflow"};
+  void overflow() {
+    // Reclaim at least half the queue from the busiest sources. A build
+    // storm should not force unrelated files to rebind and reread.
+    std::vector<std::pair<size_t, Id>> sizes;
+    sizes.reserve(pending.size());
+    for (const auto& [id, source] : pending) sizes.emplace_back(source.count, id);
+    std::sort(sizes.rbegin(), sizes.rend());
+    for (const auto& [count, id] : sizes) {
+      pending.erase(id);
+      queuedEvents -= count;
+      if (queuedEvents <= MAX_QUEUED_EVENTS / 2) break;
     }
-    messages.erase(std::remove_if(messages.begin(), messages.end(),
-      [](const Message& pending) { return pending.type == "changes"; }), messages.end());
-    queuedEvents = 0;
-    if (queuedInvalidations.insert(id).second)
-      messages.push_back({"invalidate", id, {}, "queue-overflow"});
+
+    // Keep lifecycle order and replace each lost source at its first batch.
+    // Rebuild surviving indices as we compact the deque.
+    size_t out = 0;
+    for (size_t i = 0; i < messages.size(); ++i) {
+      auto& message = messages[i];
+      if (message.type == "changes") {
+        auto found = pending.find(message.id);
+        if (found != pending.end()) found->second.lastBatch = out;
+        else if (queuedInvalidations.emplace(message.id, out).second)
+          message = {"invalidate", message.id, {}, "queue-overflow"};
+        else continue;
+      } else if (message.type == "invalidate") queuedInvalidations.at(message.id) = out;
+      if (out != i) messages[out] = std::move(message);
+      ++out;
+    }
+    messages.resize(out);
   }
 
   void appendChanges(Id id, std::vector<Event>& events) {
-    // Only join adjacent deliveries. Never delay a wakeup, cross another
-    // source or collapse a rename, deletion or recreation.
-    Message* tail = messages.empty() ? nullptr : &messages.back();
-    if (tail && (tail->id != id || tail->type != "changes")) tail = nullptr;
+    auto& source = pending[id];
     for (auto& event : events) {
-      if (tail && event.action == "updated") {
-        auto& last = tail->events.back();
+      // Overlapping watches interleave notifications for the same write.
+      // Fold only consecutive updates within this subscription.
+      if (source.count && event.action == "updated") {
+        auto& last = messages[source.lastBatch].events.back();
         if (last.action == "updated" && last.path == event.path) {
           last.contentChanged |= event.contentChanged;
           continue;
         }
       }
-      if (queuedEvents == MAX_QUEUED_EVENTS) return overflow(id);
-      if (!tail || tail->events.size() == MAX_BATCH_EVENTS) {
-        messages.push_back({"changes", id});
-        tail = &messages.back();
+      if (queuedEvents == MAX_QUEUED_EVENTS) {
+        overflow();
+        // Erasing a different subscription leaves this reference valid.
+        if (!pending.count(id)) return;
       }
-      tail->events.push_back(std::move(event));
+      // New events stay in global delivery order, even across subscriptions.
+      if (!source.count || source.lastBatch + 1 != messages.size() ||
+          messages.back().events.size() == MAX_BATCH_EVENTS) {
+        source.lastBatch = messages.size();
+        messages.push_back({"changes", id});
+      }
+      messages.back().events.push_back(std::move(event));
+      ++source.count;
       ++queuedEvents;
     }
   }
@@ -250,13 +281,23 @@ void Engine::emit(Message message) {
   // Once a source is invalid, more activity adds no information until JS has
   // consumed the invalidation and started reconciliation. This also bounds a
   // sustained stream of kernel-overflow notifications while JS is stalled.
-  if ((message.type == "changes" || message.type == "invalidate" || message.type == "guard") && queue.queuedInvalidations.count(message.id)) return;
+  if (message.type == "invalidate") {
+    auto [found, inserted] = queue.queuedInvalidations.emplace(message.id, queue.messages.size());
+    if (!inserted) {
+      // Queue pressure is recoverable. A later loss of native coverage can
+      // close the watch, so the single notification must explain that loss.
+      if (message.reason == "root-changed" || message.reason == "directory-watch-lost" ||
+          message.reason == "native-overflow")
+        queue.messages[found->second].reason = std::move(message.reason);
+      return;
+    }
+  } else if ((message.type == "changes" || message.type == "guard") &&
+             queue.queuedInvalidations.count(message.id)) return;
   if (message.type == "guard" && queue.queuedGuards.count(message.id)) return;
   if (message.type == "changes") {
     queue.appendChanges(message.id, message.events);
   } else {
-    if (message.type == "invalidate") queue.queuedInvalidations.insert(message.id);
-    else if (message.type == "guard") queue.queuedGuards.insert(message.id);
+    if (message.type == "guard") queue.queuedGuards.insert(message.id);
     queue.messages.push_back(std::move(message));
   }
 

@@ -113,6 +113,39 @@ test(
   },
 );
 
+test(
+  'interleaved writes to overlapping watches do not exhaust the delivery queue',
+  {skip: process.platform === 'darwin', timeout: 20000},
+  async (t) => {
+    const {root, engine} = fixture(t);
+    const file = path.join(root, 'log');
+    const end = path.join(root, 'end');
+    fs.writeFileSync(file, 'original');
+    const watches = [observe(engine, root), observe(engine, root, true)];
+    await Promise.all(watches.map(({handle}) => handle.ready));
+    // Both subscriptions together exceed 8192 notifications. The alternating
+    // metadata changes also keep inotify from coalescing all the writes.
+    for (let i = 0; i < 2200; ++i) {
+      fs.appendFileSync(file, 'x');
+      fs.utimesSync(file, i + 1, i + 1);
+    }
+    fs.writeFileSync(end, '');
+    for (const watch of watches) {
+      await until(
+        () =>
+          watch.any(end) || watch.messages.some((m) => m.type !== 'changes'),
+        'delivery through both sources',
+      );
+      assert.ok(watch.messages.every((m) => m.type === 'changes'));
+      const updates = watch.messages
+        .flatMap((m) => m.events)
+        .filter((e) => e.path === file);
+      assert.ok(updates.some((event) => event.contentChanged));
+      assert.ok(updates.length < 2200, 'redundant updates coalesced per watch');
+    }
+  },
+);
+
 test('shallow and recursive watches coexist and close independently', async (t) => {
   const {root, engine} = fixture(t);
   const child = path.join(root, 'child');
@@ -662,22 +695,71 @@ test(
 );
 
 test(
+  'removing a directory after queue overflow reports why the watch closed',
+  {skip: process.platform === 'darwin', timeout: 20000},
+  async (t) => {
+    const {root, engine} = fixture(t);
+    const first = path.join(root, 'first');
+    const second = path.join(root, 'second');
+    fs.writeFileSync(first, 'x');
+    const watch = observe(engine, root);
+    await watch.handle.ready;
+    // Two pairs of rename endpoints per iteration fill the queue without
+    // creating thousands of files. Remove the root before JS can drain.
+    for (let i = 0; i < 2200; ++i) {
+      fs.renameSync(first, second);
+      fs.renameSync(second, first);
+    }
+    fs.unlinkSync(first);
+    fs.rmdirSync(root);
+    await watch.handle.closed;
+    assert.equal(watch.messages.at(-1)?.reason, 'root-changed');
+  },
+);
+
+test(
   'a stalled JS consumer gets bounded-queue invalidation and watching continues',
   {timeout: 30000},
   async (t) => {
     const {root, engine} = fixture(t);
+    const settings = path.join(root, 'settings');
+    fs.mkdirSync(settings);
+    const quiet = observe(engine, settings);
     const watches = [observe(engine, root), observe(engine, root)];
+    await quiet.handle.ready;
     await Promise.all(watches.map((watch) => watch.handle.ready));
+    const first = path.join(settings, 'first');
+    const second = path.join(settings, 'second');
+    fs.writeFileSync(first, 'x');
     // Both create and write notifications accumulate while JS cannot drain the
     // native queue. macOS may coalesce writes; exceed the cap with distinct paths.
     for (let i = 0; i < 10000; ++i)
       fs.writeFileSync(path.join(root, `burst-${i}`), 'x');
+    fs.writeFileSync(second, 'y');
     // Lifecycle acknowledgements survive replacement of queued changes with
     // invalidations, including a source armed while those messages are pending.
     const starting = observe(engine, root);
     await starting.handle.ready;
     starting.handle.dispose();
     await starting.handle.closed;
+    await until(
+      () =>
+        (quiet.any(first) && quiet.any(second)) ||
+        quiet.messages.some((m) => m.type !== 'changes'),
+      'small subscription across the overflow',
+    );
+    if (
+      process.platform === 'linux' &&
+      quiet.messages.some((m) => m.reason === 'native-overflow')
+    ) {
+      await quiet.handle.closed;
+    } else {
+      assert.ok(
+        quiet.messages.every((m) => m.type === 'changes'),
+        'unrelated source remained valid',
+      );
+      assert.ok(quiet.any(first) && quiet.any(second));
+    }
     for (const watch of watches) {
       await until(
         () => watch.messages.some((message) => message.type === 'invalidate'),
