@@ -247,9 +247,12 @@ async function main() {
     const saved = [];
     const entries = [];
     const temporary = path.join(profile, 'next');
+    // Each subscription keeps its own root spelling. On macOS the fixed
+    // file may start with /var while the tree starts with /private/var.
+    const treeConfig = path.join(root, 'profile', 'config');
     stable.onDidChange((batch) => saved.push(...batch));
     tree.onDidChange((batch) => {
-      entries.push(...batch.filter((event) => event.path === config));
+      entries.push(...batch.filter((event) => event.path === treeConfig));
     });
     for (let i = 0; i < 32; ++i) {
       fs.writeFileSync(temporary, 'revision-' + i);
@@ -327,9 +330,14 @@ async function main() {
         `persistent service iteration ${iteration + 1}/${iterations} passed`,
       );
     }
-    for (const events of [saved, entries]) {
+    for (const [events, expectedPath] of [
+      [saved, config],
+      [entries, treeConfig],
+    ]) {
       assert.ok(
-        events.every((event) => event.action === 'updated'),
+        events.every(
+          (event) => event.action === 'updated' && event.path === expectedPath,
+        ),
         JSON.stringify(events),
       );
     }
