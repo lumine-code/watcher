@@ -3,7 +3,6 @@
 #endif
 #include <windows.h>
 #include "engine.hh"
-#include <cstring>
 #include <unordered_map>
 
 namespace lumine {
@@ -22,16 +21,24 @@ fs::path extendedLengthPath(fs::path path) {
 }
 
 class Windows : public Platform {
+  static constexpr DWORD BUFFER_BYTES = 64 * 1024;
+  using Buffer = std::unique_ptr<DWORD[]>;
+  static Buffer allocateBuffer() { return Buffer(new DWORD[BUFFER_BYTES / sizeof(DWORD)]); }
+
   struct Subscription {
     Windows* owner;
     Source source;
+    std::string prefix;
     HANDLE directory = INVALID_HANDLE_VALUE;
     OVERLAPPED overlapped{};
-    std::vector<DWORD> read = std::vector<DWORD>(16384), write = std::vector<DWORD>(16384);
+    Buffer write = allocateBuffer();
     bool pending = false, closing = false;
     ~Subscription() { if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory); }
   };
   std::unordered_map<Id, std::shared_ptr<Subscription>> sources;
+  // Completion routines run serially on this thread in SleepEx. Only the
+  // buffer owned by the outstanding read needs to be per subscription.
+  Buffer read = allocateBuffer();
   HANDLE ownerThread;
 public:
   explicit Windows(Engine& engine) : Platform(engine) {
@@ -48,6 +55,8 @@ public:
     if (!fs::is_directory(status)) throw fs::filesystem_error("Expected a directory", path, std::make_error_code(std::errc::not_a_directory));
     auto sub = std::make_shared<Subscription>();
     sub->source = source;
+    sub->prefix = source.path;
+    if (sub->prefix.back() != '\\') sub->prefix += '\\';
     sub->owner = this;
     sub->overlapped.hEvent = sub.get();
     sub->directory = CreateFileW(nativePath.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
@@ -82,8 +91,9 @@ private:
     engine.closed(sub->source.id);
   }
   bool arm(const std::shared_ptr<Subscription>& sub) {
-    BOOL result = ReadDirectoryChangesW(sub->directory, sub->write.data(), static_cast<DWORD>(sub->write.size() * sizeof(DWORD)), sub->source.recursive,
-      FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+    DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+    if (!sub->source.guard) filter |= FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    BOOL result = ReadDirectoryChangesW(sub->directory, sub->write.get(), BUFFER_BYTES, sub->source.recursive, filter,
       nullptr, &sub->overlapped, [](DWORD error, DWORD bytes, OVERLAPPED* overlapped) {
         auto raw = static_cast<Subscription*>(overlapped->hEvent);
         // The map owns every pending source. Keep a local reference while
@@ -109,27 +119,36 @@ private:
     if (error != ERROR_SUCCESS && error != ERROR_NOTIFY_ENUM_DIR) {
       engine.error(sub->source, std::system_category().message(error), "ERR_WATCH_READ"); finish(sub); return;
     }
-    std::swap(sub->read, sub->write);
+    read.swap(sub->write);
     if (!arm(sub)) return;
     if (bytes == 0 || error == ERROR_NOTIFY_ENUM_DIR) { engine.invalidate(sub->source.id, "native-overflow"); return; }
+    if (sub->source.guard) { engine.emit({"guard", sub->source.id}); return; }
     std::vector<Event> events;
-    const auto* buffer = reinterpret_cast<const unsigned char*>(sub->read.data());
+    const auto* buffer = reinterpret_cast<const unsigned char*>(read.get());
     size_t offset = 0;
     const size_t header = offsetof(FILE_NOTIFY_INFORMATION, FileName);
     while (offset < bytes) {
       if (bytes - offset < header) { engine.invalidate(sub->source.id, "invalid-native-event"); return; }
       auto info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buffer + offset);
       if (info->FileNameLength % sizeof(WCHAR) || info->FileNameLength > bytes - offset - header) { engine.invalidate(sub->source.id, "invalid-native-event"); return; }
-      auto name = fs::path(std::wstring(info->FileName, info->FileNameLength / sizeof(WCHAR)));
-      auto path = utf8(fs::u8path(sub->source.path) / name);
-      std::string action;
+      const char* action;
       switch (info->Action) {
         case FILE_ACTION_ADDED: case FILE_ACTION_RENAMED_NEW_NAME: action = "created"; break;
         case FILE_ACTION_REMOVED: case FILE_ACTION_RENAMED_OLD_NAME: action = "deleted"; break;
         case FILE_ACTION_MODIFIED: action = "updated"; break;
-        default: engine.invalidate(sub->source.id, "unknown-native-event"); break;
+        default: engine.invalidate(sub->source.id, "unknown-native-event"); return;
       }
-      if (!action.empty()) events.push_back({action, path, action == "updated"});
+      // The OS supplies a relative name. Convert just that suffix, keeping
+      // the caller's exact drive, UNC or extended-length root spelling.
+      const int length = static_cast<int>(info->FileNameLength / sizeof(WCHAR));
+      const auto& prefix = sub->prefix;
+      std::string path(prefix);
+      path.resize(prefix.size() + 3 * length);
+      int written = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, info->FileName, length,
+                                        path.data() + prefix.size(), 3 * length, nullptr, nullptr);
+      if (!written) { engine.invalidate(sub->source.id, "invalid-native-event"); return; }
+      path.resize(prefix.size() + written);
+      events.push_back({action, std::move(path), info->Action == FILE_ACTION_MODIFIED});
       if (!info->NextEntryOffset) break;
       if (info->NextEntryOffset < header + info->FileNameLength || info->NextEntryOffset % alignof(DWORD) || info->NextEntryOffset >= bytes - offset) { engine.invalidate(sub->source.id, "invalid-native-event"); return; }
       offset += info->NextEntryOffset;

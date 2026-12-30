@@ -1,39 +1,44 @@
 'use strict';
 const path = require('node:path');
 
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  // Cancellation is allowed before callers have observed ready. Keep the
-  // original promise rejecting without a process-level unhandled rejection.
-  promise.catch(() => {});
-  return {promise, resolve, reject};
-}
-
 function failure(message, code) {
   return Object.assign(new Error(message), {code});
+}
+
+function cancel(handle) {
+  handle.disposed = true;
+  handle.callback = null;
+  // Avoid allocating an error and stack for every already armed source.
+  handle.ready?.reject(
+    Object.assign(failure('The directory watch was cancelled', 'ABORT_ERR'), {
+      name: 'AbortError',
+    }),
+  );
+  handle.ready = null;
+}
+
+function finish(handle, message, code) {
+  handle.disposed = true;
+  handle.callback = null;
+  handle.ready?.reject(failure(message, code));
+  handle.ready = null;
+  handle.closed.resolve();
 }
 
 exports.createWrapper = (NativeEngine) => ({
   createEngine() {
     const handles = new Map();
-    const closed = deferred();
+    const closed = Promise.withResolvers();
     let closing = false,
       nextId = 0;
     const native = new NativeEngine((message) => {
       if (message.type === 'engineClosed') {
         for (const handle of handles.values()) {
-          handle.disposed = true;
-          handle.ready.reject(
-            failure(
-              'The filesystem engine closed before readiness',
-              'ERR_ENGINE_CLOSED',
-            ),
+          finish(
+            handle,
+            'The filesystem engine closed before readiness',
+            'ERR_ENGINE_CLOSED',
           );
-          handle.closed.resolve();
         }
         handles.clear();
         native.release();
@@ -41,44 +46,38 @@ exports.createWrapper = (NativeEngine) => ({
         return;
       }
       if (message.type === 'engineError') {
+        closing = true;
         for (const handle of handles.values()) {
-          const error = Object.assign(
-            new Error(message.error.message),
-            message.error,
+          handle.ready?.reject(
+            Object.assign(new Error(message.error.message), message.error),
           );
-          handle.ready.reject(error);
+          handle.ready = null;
           if (!handle.disposed)
             handle.callback({type: 'error', error: message.error});
         }
-        closing = true;
         return;
       }
       const handle = handles.get(message.id);
       if (!handle) return;
       if (message.type === 'closed') {
-        handle.disposed = true;
-        handle.ready.reject(
-          failure(
-            'The directory watch closed before readiness',
-            'ERR_WATCH_CLOSED',
-          ),
+        finish(
+          handle,
+          'The directory watch closed before readiness',
+          'ERR_WATCH_CLOSED',
         );
-        handle.closed.resolve();
         handles.delete(message.id);
       } else if (message.type === 'ready') {
-        if (!handle.disposed) handle.ready.resolve();
+        handle.ready?.resolve();
+        handle.ready = null;
       } else if (!handle.disposed) {
-        if (message.type === 'error')
-          handle.ready.reject(
+        if (message.type === 'error') {
+          handle.ready?.reject(
             Object.assign(new Error(message.error.message), message.error),
           );
+          handle.ready = null;
+        }
         const {id: _id, ...event} = message;
-        if (handle.guard && event.type === 'changes') {
-          // The Windows/Linux fallback remains shallow, but a directory's
-          // timestamp notification is not a change to its membership.
-          if (event.events.some((change) => change.action !== 'updated'))
-            handle.callback({type: 'guard'});
-        } else handle.callback(event);
+        handle.callback(event);
       }
     });
     return {
@@ -107,11 +106,13 @@ exports.createWrapper = (NativeEngine) => ({
         if (typeof callback !== 'function')
           throw new TypeError('Expected a directory watch callback');
         const id = ++nextId;
+        const ready = Promise.withResolvers();
+        // Cancellation may precede the caller observing the original promise.
+        ready.promise.catch(() => {});
         const handle = {
-          ready: deferred(),
-          closed: deferred(),
+          ready,
+          closed: Promise.withResolvers(),
           callback,
-          guard: options.guard ?? false,
           disposed: false,
         };
         handles.set(id, handle);
@@ -122,17 +123,11 @@ exports.createWrapper = (NativeEngine) => ({
           options.guard ?? false,
         );
         return {
-          ready: handle.ready.promise,
+          ready: ready.promise,
           closed: handle.closed.promise,
           dispose() {
             if (handle.disposed) return;
-            handle.disposed = true;
-            handle.ready.reject(
-              Object.assign(
-                failure('The directory watch was cancelled', 'ABORT_ERR'),
-                {name: 'AbortError'},
-              ),
-            );
+            cancel(handle);
             native.unwatch(id);
           },
         };
@@ -140,15 +135,7 @@ exports.createWrapper = (NativeEngine) => ({
       close() {
         if (!closing) {
           closing = true;
-          for (const handle of handles.values()) {
-            handle.disposed = true;
-            handle.ready.reject(
-              Object.assign(
-                failure('The directory watch was cancelled', 'ABORT_ERR'),
-                {name: 'AbortError'},
-              ),
-            );
-          }
+          for (const handle of handles.values()) cancel(handle);
           native.close();
         }
         return closed.promise;

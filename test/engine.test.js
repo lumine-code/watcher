@@ -68,6 +68,51 @@ test('ready arms creation, modification and deletion notifications', async (t) =
   await until(() => watch.has('deleted', file), 'delete');
 });
 
+test(
+  'queued updates keep content hints and both sides of replacement in order',
+  // FSEvents can report only the final state of the entire sequence.
+  {skip: process.platform === 'darwin'},
+  async (t) => {
+    const {root, engine} = fixture(t);
+    const file = path.join(root, 'current');
+    const old = path.join(root, 'previous');
+    const sentinel = path.join(root, 'end');
+    fs.writeFileSync(file, 'before');
+    const watch = observe(engine, root);
+    await watch.handle.ready;
+
+    // Keep JS busy while the native producer queues the writes. Metadata
+    // following the write must not erase the Linux content hint.
+    for (let i = 0; i < 128; ++i) fs.appendFileSync(file, 'x');
+    fs.utimesSync(file, 1000, 1000);
+    fs.renameSync(file, old);
+    fs.writeFileSync(file, 'after');
+    fs.writeFileSync(sentinel, '');
+    await until(() => watch.has('created', sentinel), 'end of burst');
+    const events = watch.messages.flatMap((message) => message.events);
+    const moved = events.findIndex((event) => event.action === 'deleted');
+    assert.ok(moved > 0);
+    assert.ok(events.slice(0, moved).some((event) => event.contentChanged));
+    assert.deepEqual(events.slice(moved, moved + 3), [
+      {action: 'deleted', path: file},
+      {action: 'created', path: old},
+      {action: 'created', path: file},
+    ]);
+    assert.ok(
+      events
+        .slice(moved + 3)
+        .some((event) => event.path === file && event.contentChanged),
+    );
+    for (const {events} of watch.messages) {
+      for (let i = 1; i < events.length; ++i) {
+        const previous = events[i - 1];
+        if (previous.action === 'updated' && events[i].action === 'updated')
+          assert.notEqual(previous.path, events[i].path);
+      }
+    }
+  },
+);
+
 test('shallow and recursive watches coexist and close independently', async (t) => {
   const {root, engine} = fixture(t);
   const child = path.join(root, 'child');
@@ -175,6 +220,9 @@ test('mass deletion of nested files preserves directory cleanup and later recrea
     () => files.every((file) => watch.has('created', file)),
     'populated nested tree',
   );
+  for (const {events} of watch.messages) {
+    if (events) assert.ok(events.length <= 256, 'bounded change batch');
+  }
   watch.messages.length = 0;
   for (const file of files) fs.unlinkSync(file);
   await until(

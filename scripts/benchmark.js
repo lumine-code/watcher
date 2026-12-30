@@ -3,6 +3,66 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {createEngine} = require('..');
+
+async function burst(engine, directory, writes, sameFile) {
+  fs.mkdirSync(directory);
+  const file = path.join(directory, 'current');
+  const end = path.join(directory, 'end');
+  fs.writeFileSync(file, 'original');
+  const done = Promise.withResolvers();
+  let callbacks = 0,
+    events = 0,
+    hints = 0,
+    guards = 0;
+  let reachedEnd = false;
+  const watch = engine.watchDirectory(directory, {}, (message) => {
+    if (message.type !== 'changes') {
+      done.reject(new Error(message.reason ?? message.error.message));
+      return;
+    }
+    ++callbacks;
+    events += message.events.length;
+    for (const event of message.events) {
+      if (event.contentChanged) ++hints;
+      if (event.path === end) reachedEnd = true;
+    }
+    if (reachedEnd && guards) done.resolve();
+  });
+  const guard = engine.watchDirectory(directory, {guard: true}, (message) => {
+    if (message.type === 'guard') {
+      ++guards;
+      if (reachedEnd) done.resolve();
+    } else done.reject(new Error(message.reason ?? message.error.message));
+  });
+  let timer;
+  try {
+    await Promise.all([watch.ready, guard.ready]);
+    // Keep JS occupied while the OS and the native thread collect work.
+    // Measure delivery separately from the cost of the synchronous writes.
+    for (let i = 0; i < writes; ++i) {
+      if (sameFile) fs.appendFileSync(file, 'x');
+      else fs.writeFileSync(path.join(directory, String(i)), 'x');
+    }
+    fs.writeFileSync(end, '');
+    const start = performance.now();
+    timer = setTimeout(() => done.reject(new Error('Burst timed out')), 10000);
+    await done.promise;
+    return {
+      writes,
+      callbacks,
+      events,
+      hints,
+      guards,
+      drainMs: performance.now() - start,
+    };
+  } finally {
+    clearTimeout(timer);
+    watch.dispose();
+    guard.dispose();
+    await Promise.all([watch.closed, guard.closed]);
+  }
+}
+
 async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'watcher-benchmark-'));
   for (let d = 0; d < 100; ++d) {
@@ -52,20 +112,41 @@ async function main() {
     await watch.closed;
     await engine.close();
     latency.sort((a, b) => a - b);
-    console.log(
-      JSON.stringify({
-        node: process.version,
-        platform: process.platform,
-        directories: 100,
-        files: 1000,
-        readyMs,
-        closeMs: performance.now() - closeStart,
-        rssDelta: process.memoryUsage().rss - rss,
-        idleCpuMs: (idle.user + idle.system) / 1000,
-        latencyP50Ms: latency[10],
-        latencyP95Ms: latency[19],
-      }),
-    );
+    const closeMs = performance.now() - closeStart;
+    const rssDelta = process.memoryUsage().rss - rss;
+    const bursts = createEngine();
+    try {
+      const repeated = await burst(
+        bursts,
+        path.join(root, 'repeated'),
+        2000,
+        true,
+      );
+      const distinct = await burst(
+        bursts,
+        path.join(root, 'distinct'),
+        1500,
+        false,
+      );
+      console.log(
+        JSON.stringify({
+          node: process.version,
+          platform: process.platform,
+          directories: 100,
+          files: 1000,
+          readyMs,
+          closeMs,
+          rssDelta,
+          idleCpuMs: (idle.user + idle.system) / 1000,
+          latencyP50Ms: latency[10],
+          latencyP95Ms: latency[19],
+          repeated,
+          distinct,
+        }),
+      );
+    } finally {
+      await bursts.close();
+    }
   } finally {
     await engine.close();
     fs.rmSync(root, {recursive: true, force: true});

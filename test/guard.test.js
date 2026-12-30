@@ -97,20 +97,26 @@ test('guard cancellation suppresses startup and queued callbacks', async (t) => 
   assert.deepEqual(messages, []);
 });
 
-test(
-  'macOS guards exclude even immediate file content changes',
-  {skip: process.platform !== 'darwin'},
-  async (t) => {
-    const {root, engine} = fixture(t);
-    const file = path.join(root, 'file');
-    fs.writeFileSync(file, 'before');
-    const {handle, messages} = observe(engine, root);
-    await handle.ready;
-    fs.appendFileSync(file, 'after');
-    await pause(200);
-    assert.deepEqual(messages, []);
-  },
-);
+test('a guard ignores direct writes without silencing a shared content watch', async (t) => {
+  const {root, engine} = fixture(t);
+  const file = path.join(root, 'file');
+  fs.writeFileSync(file, 'before');
+  const events = [];
+  const content = engine.watchDirectory(root, {}, (message) => {
+    if (message.events) events.push(...message.events);
+  });
+  const {handle, messages} = observe(engine, root);
+  await Promise.all([content.ready, handle.ready]);
+  for (let i = 0; i < 128; ++i) fs.appendFileSync(file, 'x');
+  await until(
+    () => events.some((event) => event.path === file && event.contentChanged),
+    'shared content watch',
+  );
+  assert.deepEqual(messages, []);
+  fs.renameSync(file, path.join(root, 'renamed'));
+  await until(() => messages.length, 'membership after content writes');
+  assert.ok(messages.every((message) => message.type === 'guard'));
+});
 
 test(
   'macOS guard ancestor movement invalidates fixed directory locations',

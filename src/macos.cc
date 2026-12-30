@@ -3,7 +3,6 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/event.h>
-#include <unordered_map>
 #include "engine.hh"
 #include <set>
 
@@ -23,7 +22,9 @@ class MacOS : public Platform {
     MacOS* owner;
     Source source;
     fs::path canonical;
-    std::unordered_map<std::string, struct stat> seen;
+    // Keep descendants contiguous so removing a subtree never scans the
+    // metadata for every unrelated entry in the project.
+    std::map<std::string, struct stat> seen;
     FSEventStreamRef stream = nullptr;
     std::vector<std::shared_ptr<GuardNode>> guardNodes;
   };
@@ -275,21 +276,21 @@ private:
     }
   }
 
-  static bool existsAtSpelling(const fs::path& path, fs::file_status status) {
+  static bool existsAtSpelling(const fs::path& path, const struct stat& status) {
     // Both spellings can resolve to the same FIFO after a case-only rename.
     // Read the stored directory entry without opening the pipe.
-    if (fs::is_fifo(status)) {
+    if (S_ISFIFO(status.st_mode)) {
       const auto name = path.filename();
       std::error_code error;
       for (fs::directory_iterator entry(path.parent_path(), error), end;
            !error && entry != end; entry.increment(error)) {
         if (entry->path().filename() == name) return true;
       }
-      // An unreadable parent cannot disprove the successful symlink_status.
+      // An unreadable parent cannot disprove the successful lstat.
       return static_cast<bool>(error);
     }
 
-    // The entry can be replaced by a FIFO after symlink_status.
+    // The entry can be replaced by a FIFO after lstat.
     int fd = open(path.c_str(), O_EVTONLY | O_SYMLINK | O_NONBLOCK);
     if (fd < 0) return true;
     char actual[PATH_MAX];
@@ -316,19 +317,16 @@ private:
       bool created = flags[i] & kFSEventStreamEventFlagItemCreated;
       bool removed = flags[i] & kFSEventStreamEventFlagItemRemoved;
       bool renamed = flags[i] & kFSEventStreamEventFlagItemRenamed;
-      std::string action = "updated";
-      if ((created && removed) || renamed) {
-        std::error_code error;
-        auto status = fs::symlink_status(path, error);
-        bool exists = fs::exists(status);
-        if (exists && renamed) exists = existsAtSpelling(path, status);
-        action = !exists ? "deleted" : sub.seen.count(lexical) ? "updated" : "created";
-      } else if (created) action = sub.seen.count(lexical) ? "updated" : "created";
-      else if (removed) action = "deleted";
+      auto previous = sub.seen.find(lexical);
       struct stat current{};
       bool inspected = lstat(path.c_str(), &current) == 0;
+      std::string action = "updated";
+      if ((created && removed) || renamed) {
+        bool exists = inspected && (!renamed || existsAtSpelling(path, current));
+        action = !exists ? "deleted" : previous != sub.seen.end() ? "updated" : "created";
+      } else if (created) action = previous != sub.seen.end() ? "updated" : "created";
+      else if (removed) action = "deleted";
       bool contentChanged = action == "updated" && (flags[i] & kFSEventStreamEventFlagItemModified);
-      auto previous = sub.seen.find(lexical);
       if (contentChanged && inspected && previous != sub.seen.end()) {
         const auto& old = previous->second;
         bool sameContentStamp = current.st_dev == old.st_dev && current.st_ino == old.st_ino && current.st_size == old.st_size && current.st_mtimespec.tv_sec == old.st_mtimespec.tv_sec && current.st_mtimespec.tv_nsec == old.st_mtimespec.tv_nsec;
@@ -343,13 +341,19 @@ private:
       // only live entry metadata needed to disambiguate subsequent activity.
       if (action == "deleted") {
         bool directory = (flags[i] & kFSEventStreamEventFlagItemIsDir) || (previous != sub.seen.end() && S_ISDIR(previous->second.st_mode));
+        if (previous != sub.seen.end()) sub.seen.erase(previous);
         if (directory) {
-          for (auto it = sub.seen.begin(); it != sub.seen.end();) {
-            if (within(it->first, lexical)) it = sub.seen.erase(it); else ++it;
-          }
-        } else sub.seen.erase(lexical);
-      } else if (inspected) sub.seen.insert_or_assign(lexical, current);
-      events.push_back({action, lexical, contentChanged});
+          auto prefix = lexical;
+          if (prefix.back() != '/') prefix += '/';
+          auto it = sub.seen.lower_bound(prefix);
+          while (it != sub.seen.end() && it->first.compare(0, prefix.size(), prefix) == 0)
+            it = sub.seen.erase(it);
+        }
+      } else if (inspected) {
+        if (previous != sub.seen.end()) previous->second = current;
+        else sub.seen.emplace(lexical, current);
+      }
+      events.push_back({std::move(action), std::move(lexical), contentChanged});
     }
     engine.changes(sub.source.id, std::move(events));
   }

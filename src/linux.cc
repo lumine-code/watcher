@@ -44,9 +44,9 @@ public:
   void remove(Id id) override {
     auto found = sources.find(id);
     if (found != sources.end()) {
-      auto paths = found->second.paths;
+      auto paths = std::move(found->second.paths);
+      sources.erase(found);
       for (const auto& item : paths) detach(id, item.first);
-      sources.erase(id);
     }
     engine.closed(id);
   }
@@ -82,7 +82,7 @@ private:
     std::vector<Event> discovered;
     int rootWatch = -1;
     while (!pending.empty()) {
-      auto path = pending.back(); pending.pop_back();
+      auto path = std::move(pending.back()); pending.pop_back();
       // An explicit root may resolve through a symlink. Traversed descendants
       // must remain directories even if replaced by a symlink during startup.
       const bool sourceRoot = path == sourcePath;
@@ -204,8 +204,12 @@ private:
         if ((event->mask & IN_IGNORED) && retired.erase(event->wd)) continue;
         auto found = owners.find(event->wd);
         if (found == owners.end()) continue;
-        auto ids = found->second;
-        for (auto id : ids) process(id, *event);
+        // process may detach owners. A single ID needs no set snapshot.
+        if (found->second.size() == 1) process(*found->second.begin(), *event);
+        else {
+          auto ids = found->second;
+          for (auto id : ids) process(id, *event);
+        }
       }
     }
   }
@@ -215,12 +219,22 @@ private:
     auto& sub = found->second;
     auto directory = sub.paths.find(event.wd);
     if (directory == sub.paths.end()) return;
-    std::string path = directory->second;
-    if (event.len) path = utf8(fs::u8path(path) / event.name);
     if (!event.len && (event.mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED | IN_UNMOUNT))) {
       if (event.wd == sub.rootWatch) { engine.invalidate(id, "root-changed"); remove(id); }
       else if (event.mask & (IN_IGNORED | IN_UNMOUNT)) { engine.invalidate(id, "directory-watch-lost"); remove(id); }
       return;
+    }
+    // inotify shares the descriptor and mask with ordinary watches. Filter
+    // here so adding a guard never disables another owner's write events.
+    if (sub.source.guard) {
+      if (event.mask & (IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM))
+        engine.emit({"guard", id});
+      return;
+    }
+    std::string path = directory->second;
+    if (event.len) {
+      if (path.back() != '/') path += '/';
+      path += event.name;
     }
     std::string action;
     if (event.mask & (IN_CREATE | IN_MOVED_TO)) action = "created";

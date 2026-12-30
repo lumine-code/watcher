@@ -69,9 +69,4 @@ private:
   std::string startupError;
 };
 inline std::string utf8(const fs::path& path) { return path.u8string(); }
-inline bool within(const std::string& path, const std::string& root) {
-  if (path == root) return true;
-  auto relative = fs::u8path(path).lexically_relative(fs::u8path(root));
-  return !relative.empty() && *relative.begin() != "..";
-}
 }

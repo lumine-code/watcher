@@ -1,4 +1,5 @@
 #include "engine.hh"
+#include <algorithm>
 #include <atomic>
 #include <stdexcept>
 #include <string_view>
@@ -8,6 +9,7 @@
 namespace lumine {
 namespace {
 constexpr size_t MAX_QUEUED_EVENTS = 8192;
+constexpr size_t MAX_BATCH_EVENTS = 256;
 
 bool setString(napi_env env, napi_value object, const char* key, std::string_view text) {
   napi_value value;
@@ -78,6 +80,43 @@ struct Engine::Delivery {
     queuedGuards.clear();
     queuedEvents = 0;
     scheduled = false;
+  }
+
+  void overflow(Id id) {
+    // Replace lost work at its original position, before any subsequent
+    // close. Compact once, even with lifecycle messages between batches.
+    for (auto& pending : messages) {
+      if (pending.type == "changes" && queuedInvalidations.insert(pending.id).second)
+        pending = {"invalidate", pending.id, {}, "queue-overflow"};
+    }
+    messages.erase(std::remove_if(messages.begin(), messages.end(),
+      [](const Message& pending) { return pending.type == "changes"; }), messages.end());
+    queuedEvents = 0;
+    if (queuedInvalidations.insert(id).second)
+      messages.push_back({"invalidate", id, {}, "queue-overflow"});
+  }
+
+  void appendChanges(Id id, std::vector<Event>& events) {
+    // Only join adjacent deliveries. Never delay a wakeup, cross another
+    // source or collapse a rename, deletion or recreation.
+    Message* tail = messages.empty() ? nullptr : &messages.back();
+    if (tail && (tail->id != id || tail->type != "changes")) tail = nullptr;
+    for (auto& event : events) {
+      if (tail && event.action == "updated") {
+        auto& last = tail->events.back();
+        if (last.action == "updated" && last.path == event.path) {
+          last.contentChanged |= event.contentChanged;
+          continue;
+        }
+      }
+      if (queuedEvents == MAX_QUEUED_EVENTS) return overflow(id);
+      if (!tail || tail->events.size() == MAX_BATCH_EVENTS) {
+        messages.push_back({"changes", id});
+        tail = &messages.back();
+      }
+      tail->events.push_back(std::move(event));
+      ++queuedEvents;
+    }
   }
 
   static void callJs(napi_env env, napi_value fn, void* context, void*) {
@@ -213,22 +252,11 @@ void Engine::emit(Message message) {
   // sustained stream of kernel-overflow notifications while JS is stalled.
   if ((message.type == "changes" || message.type == "invalidate" || message.type == "guard") && queue.queuedInvalidations.count(message.id)) return;
   if (message.type == "guard" && queue.queuedGuards.count(message.id)) return;
-  if (message.type == "changes" && queue.queuedEvents + message.events.size() > MAX_QUEUED_EVENTS) {
-    // Lifecycle messages survive overflow; every lost batch invalidates its source.
-    std::map<Id, bool> lost;
-    lost[message.id] = true;
-    for (auto it = queue.messages.begin(); it != queue.messages.end();) {
-      if (it->type == "changes") { lost[it->id] = true; it = queue.messages.erase(it); }
-      else ++it;
-    }
-    queue.queuedEvents = 0;
-    for (const auto& item : lost) {
-      if (queue.queuedInvalidations.insert(item.first).second) queue.messages.push_back({"invalidate", item.first, {}, "queue-overflow"});
-    }
+  if (message.type == "changes") {
+    queue.appendChanges(message.id, message.events);
   } else {
     if (message.type == "invalidate") queue.queuedInvalidations.insert(message.id);
     else if (message.type == "guard") queue.queuedGuards.insert(message.id);
-    queue.queuedEvents += message.events.size();
     queue.messages.push_back(std::move(message));
   }
 
