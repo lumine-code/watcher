@@ -18,42 +18,34 @@ bool setString(napi_env env, napi_value object, const char* key, std::string_vie
          napi_set_named_property(env, object, key, value) == napi_ok;
 }
 
-bool makeMessage(napi_env env, const Message& message, napi_value& object) {
-  napi_value id;
-  if (napi_create_object(env, &object) != napi_ok ||
-      !setString(env, object, "type", message.type) ||
-      napi_create_double(env, static_cast<double>(message.id), &id) != napi_ok ||
-      napi_set_named_property(env, object, "id", id) != napi_ok) return false;
-
+bool deliver(napi_env env, napi_value receiver, napi_value fn, const Message& message) {
+  // Keep the private call bounded. The wrapper builds the public objects in
+  // one JS loop instead of crossing Node-API for every property and element.
+  napi_value args[2 + 3 * MAX_BATCH_EVENTS];
+  if (napi_create_double(env, static_cast<double>(message.id), &args[0]) != napi_ok ||
+      napi_create_string_utf8(env, message.type.data(), message.type.size(), &args[1]) != napi_ok) return false;
+  size_t count = 2;
   if (message.type == "changes") {
-    napi_value events;
-    if (napi_create_array_with_length(env, message.events.size(), &events) != napi_ok) return false;
-    for (size_t i = 0; i < message.events.size(); ++i) {
-      const auto& change = message.events[i];
-      napi_value event;
-      if (napi_create_object(env, &event) != napi_ok ||
-          !setString(env, event, "action", change.action) ||
-          !setString(env, event, "path", change.path)) return false;
-      if (change.contentChanged) {
-        napi_value changed;
-        if (napi_get_boolean(env, true, &changed) != napi_ok ||
-            napi_set_named_property(env, event, "contentChanged", changed) != napi_ok) return false;
-      }
-      if (napi_set_element(env, events, static_cast<uint32_t>(i), event) != napi_ok) return false;
+    if (message.events.size() > MAX_BATCH_EVENTS) return false;
+    for (const auto& change : message.events) {
+      if (napi_create_string_utf8(env, change.action.data(), change.action.size(), &args[count]) != napi_ok ||
+          napi_create_string_utf8(env, change.path.data(), change.path.size(), &args[count + 1]) != napi_ok ||
+          napi_get_boolean(env, change.contentChanged, &args[count + 2]) != napi_ok) return false;
+      count += 3;
     }
-    return napi_set_named_property(env, object, "events", events) == napi_ok;
-  }
-  if (message.type == "invalidate") return setString(env, object, "reason", message.reason);
-  if (message.type == "error" || message.type == "engineError") {
+  } else if (message.type == "invalidate") {
+    if (napi_create_string_utf8(env, message.reason.data(), message.reason.size(), &args[count]) != napi_ok) return false;
+    ++count;
+  } else if (message.type == "error" || message.type == "engineError") {
     napi_value error;
-    return napi_create_object(env, &error) == napi_ok &&
-           setString(env, error, "message", message.message) &&
-           setString(env, error, "code", message.code) &&
-           setString(env, error, "path", message.path) &&
-           setString(env, error, "backend", backendName()) &&
-           napi_set_named_property(env, object, "error", error) == napi_ok;
+    if (napi_create_object(env, &error) != napi_ok ||
+        !setString(env, error, "message", message.message) ||
+        !setString(env, error, "code", message.code) ||
+        !setString(env, error, "path", message.path) ||
+        !setString(env, error, "backend", backendName())) return false;
+    args[count++] = error;
   }
-  return true;
+  return napi_call_function(env, receiver, fn, count, args, nullptr) == napi_ok;
 }
 
 bool reportException(napi_env env) {
@@ -224,10 +216,12 @@ struct Engine::Delivery {
       // cleanup hooks run, while the TSFN still supplies an env and callback.
       bool same;
       if (delivery.discarded || napi_strict_equals(env, fn, fn, &same) != napi_ok) return;
-      napi_value object;
-      if ((!makeMessage(env, message, object) ||
-           napi_call_function(env, receiver, fn, 1, &object, nullptr) != napi_ok) &&
-          !reportException(env)) return;
+      // Release temporary handles after each callback, even when thousands
+      // of events shared the same wakeup. JS may retain the objects it needs.
+      napi_handle_scope scope;
+      if (napi_open_handle_scope(env, &scope) != napi_ok) return;
+      const bool ok = deliver(env, receiver, fn, message) || reportException(env);
+      if (napi_close_handle_scope(env, scope) != napi_ok || !ok) return;
     }
   }
 };

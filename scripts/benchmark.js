@@ -3,8 +3,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {createEngine} = require('..');
+const RENAME_PAIRS = 1500;
 
-async function burst(engine, directory, writes, existingFiles) {
+function renameBurst(first, second) {
+  for (let i = 0; i < RENAME_PAIRS; ++i) {
+    fs.renameSync(first, second);
+    fs.renameSync(second, first);
+  }
+}
+
+async function burst(
+  engine,
+  directory,
+  {writes = 0, existingFiles = 0, rename = false},
+) {
   fs.mkdirSync(directory);
   const files = Array.from({length: existingFiles}, (_, index) =>
     path.join(directory, 'current-' + index),
@@ -41,6 +53,7 @@ async function burst(engine, directory, writes, existingFiles) {
     await Promise.all([watch.ready, guard.ready]);
     // Keep JS occupied while the OS and the native thread collect work.
     // Measure delivery separately from the cost of the synchronous writes.
+    if (rename) renameBurst(files[0], path.join(directory, 'other'));
     for (let i = 0; i < writes; ++i) {
       if (files.length) fs.appendFileSync(files[i % files.length], 'x');
       else fs.writeFileSync(path.join(directory, String(i)), 'x');
@@ -52,6 +65,7 @@ async function burst(engine, directory, writes, existingFiles) {
     return {
       writes,
       existingFiles,
+      renames: rename ? 2 * RENAME_PAIRS : 0,
       callbacks,
       events,
       hints,
@@ -73,10 +87,7 @@ async function cancellation(engine, directory) {
   fs.writeFileSync(first, 'x');
   const watch = engine.watchDirectory(directory, {}, () => {});
   await watch.ready;
-  for (let i = 0; i < 1500; ++i) {
-    fs.renameSync(first, second);
-    fs.renameSync(second, first);
-  }
+  renameBurst(first, second);
   const start = performance.now();
   watch.dispose();
   await watch.closed;
@@ -153,24 +164,21 @@ async function main() {
     const worst = latency.at(-1);
     const bursts = createEngine();
     try {
-      const repeated = await burst(
-        bursts,
-        path.join(root, 'repeated'),
-        2000,
-        1,
-      );
-      const rotating = await burst(
-        bursts,
-        path.join(root, 'rotating'),
-        4500,
-        300,
-      );
-      const distinct = await burst(
-        bursts,
-        path.join(root, 'distinct'),
-        1500,
-        0,
-      );
+      const repeated = await burst(bursts, path.join(root, 'repeated'), {
+        writes: 2000,
+        existingFiles: 1,
+      });
+      const rotating = await burst(bursts, path.join(root, 'rotating'), {
+        writes: 4500,
+        existingFiles: 300,
+      });
+      const distinct = await burst(bursts, path.join(root, 'distinct'), {
+        writes: 1500,
+      });
+      const renamed = await burst(bursts, path.join(root, 'renamed'), {
+        rename: true,
+        existingFiles: 1,
+      });
       const cancelled = await cancellation(
         bursts,
         path.join(root, 'cancelled'),
@@ -195,6 +203,7 @@ async function main() {
           repeated,
           rotating,
           distinct,
+          renamed,
           cancelled,
         }),
       );

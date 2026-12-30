@@ -25,14 +25,28 @@ function finish(handle, message, code) {
   handle.closed.resolve();
 }
 
+function changes(fields) {
+  // The native producer passes action, path and a content flag per event.
+  // An absent hint must remain absent on the public object.
+  const events = new Array(fields.length / 3);
+  for (let i = 0, j = 0; i < fields.length; i += 3, ++j) {
+    const action = fields[i],
+      path = fields[i + 1];
+    events[j] = fields[i + 2]
+      ? {action, path, contentChanged: true}
+      : {action, path};
+  }
+  return events;
+}
+
 exports.createWrapper = (NativeEngine) => ({
   createEngine() {
     const handles = new Map();
     const closed = Promise.withResolvers();
     let closing = false,
       nextId = 0;
-    const native = new NativeEngine((message) => {
-      if (message.type === 'engineClosed') {
+    const native = new NativeEngine((id, type, ...fields) => {
+      if (type === 'engineClosed') {
         for (const handle of handles.values()) {
           finish(
             handle,
@@ -45,39 +59,39 @@ exports.createWrapper = (NativeEngine) => ({
         closed.resolve();
         return;
       }
-      if (message.type === 'engineError') {
+      if (type === 'engineError') {
+        const error = fields[0];
         closing = true;
         for (const handle of handles.values()) {
-          handle.ready?.reject(
-            Object.assign(new Error(message.error.message), message.error),
-          );
+          handle.ready?.reject(Object.assign(new Error(error.message), error));
           handle.ready = null;
-          if (!handle.disposed)
-            handle.callback({type: 'error', error: message.error});
+          if (!handle.disposed) handle.callback({type: 'error', error});
         }
         return;
       }
-      const handle = handles.get(message.id);
+      const handle = handles.get(id);
       if (!handle) return;
-      if (message.type === 'closed') {
+      if (type === 'closed') {
         finish(
           handle,
           'The directory watch closed before readiness',
           'ERR_WATCH_CLOSED',
         );
-        handles.delete(message.id);
-      } else if (message.type === 'ready') {
+        handles.delete(id);
+      } else if (type === 'ready') {
         handle.ready?.resolve();
         handle.ready = null;
       } else if (!handle.disposed) {
-        if (message.type === 'error') {
-          handle.ready?.reject(
-            Object.assign(new Error(message.error.message), message.error),
-          );
+        if (type === 'changes') {
+          handle.callback({type, events: changes(fields)});
+        } else if (type === 'error') {
+          const error = fields[0];
+          handle.ready?.reject(Object.assign(new Error(error.message), error));
           handle.ready = null;
-        }
-        const {id: _id, ...event} = message;
-        handle.callback(event);
+          handle.callback({type, error});
+        } else if (type === 'invalidate') {
+          handle.callback({type, reason: fields[0]});
+        } else handle.callback({type});
       }
     });
     return {

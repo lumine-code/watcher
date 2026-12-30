@@ -66,7 +66,7 @@ The editor service can request `{recursive: false, guard: true}` for directory m
 
 ## Building
 
-Run `npm ci`, `npm test`, and `npm run lint`. The CI matrix builds and tests Node.js 24 on Windows, macOS and Linux. `npm run benchmark` reports readiness, close latency, idle CPU, memory and event latency on a synthetic tree. It also measures callbacks and drain time after synchronous writes to one file, rotating writes to 300 files and the creation of 1500 distinct files. Counts include a final marker file. Cancellation measurements cover disposal after 3000 renames and cancelling 500 watches during startup. `node scripts/stress-windows.js --iterations 20` exercises teardown while notifications are in flight.
+Run `npm ci`, `npm test`, and `npm run lint`. The CI matrix builds and tests Node.js 24 on Windows, macOS and Linux. `npm run benchmark` reports readiness, close latency, idle CPU, memory and event latency on a synthetic tree. It also measures callbacks and drain time after synchronous writes to one file, rotating writes to 300 files, creation of 1500 distinct files and 3000 renames. Counts include a final marker file. The same rename workload runs again with disposal before delivery. A separate measurement covers cancelling 500 watches during startup. `node scripts/stress-windows.js --iterations 20` exercises teardown while notifications are in flight.
 
 ## Contributing
 

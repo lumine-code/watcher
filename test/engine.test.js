@@ -35,9 +35,9 @@ function trackedFixture(t) {
   const delivered = [];
   class TrackedEngine extends NativeEngine {
     constructor(callback) {
-      super((message) => {
-        delivered.push({id: message.id, type: message.type});
-        callback(message);
+      super((id, type, ...fields) => {
+        delivered.push({id, type});
+        callback(id, type, ...fields);
       });
     }
   }
@@ -137,6 +137,49 @@ test(
           assert.notEqual(previous.path, events[i].path);
       }
     }
+  },
+);
+
+test(
+  'retained batches preserve ordered Unicode rename pairs and the final write hint',
+  // FSEvents can report only the final name.
+  {skip: process.platform === 'darwin', timeout: 15000},
+  async (t) => {
+    const {root, engine} = fixture(t);
+    const names = ['nowy-ą😀', 'stary-Ł'].map((name) => path.join(root, name));
+    const end = path.join(root, 'end');
+    fs.writeFileSync(names[0], 'before');
+    const watch = observe(engine, root);
+    await watch.handle.ready;
+    const expected = [];
+    for (let i = 0; i < 300; ++i) {
+      const from = names[i % 2];
+      const to = names[(i + 1) % 2];
+      fs.renameSync(from, to);
+      expected.push(
+        {action: 'deleted', path: from},
+        {action: 'created', path: to},
+      );
+    }
+    fs.appendFileSync(names[0], 'after');
+    fs.writeFileSync(end, '');
+    await until(() => watch.has('created', end), 'rename burst');
+    watch.handle.dispose();
+    await watch.handle.closed;
+
+    const events = [];
+    for (const message of watch.messages) {
+      assert.deepEqual(Object.keys(message), ['type', 'events']);
+      assert.equal(message.type, 'changes');
+      assert.ok(message.events.length > 0 && message.events.length <= 256);
+      events.push(...message.events);
+    }
+    assert.deepEqual(events.slice(0, expected.length), expected);
+    assert.deepEqual(events[expected.length], {
+      action: 'updated',
+      path: names[0],
+      contentChanged: true,
+    });
   },
 );
 
