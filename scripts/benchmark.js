@@ -66,6 +66,33 @@ async function burst(engine, directory, writes, existingFiles) {
   }
 }
 
+async function cancellation(engine, directory) {
+  fs.mkdirSync(directory);
+  const first = path.join(directory, 'first');
+  const second = path.join(directory, 'second');
+  fs.writeFileSync(first, 'x');
+  const watch = engine.watchDirectory(directory, {}, () => {});
+  await watch.ready;
+  for (let i = 0; i < 1500; ++i) {
+    fs.renameSync(first, second);
+    fs.renameSync(second, first);
+  }
+  const start = performance.now();
+  watch.dispose();
+  await watch.closed;
+  const disposed = performance.now();
+  const starting = Array.from({length: 500}, () => {
+    const handle = engine.watchDirectory(directory, {}, () => {});
+    handle.dispose();
+    return handle.closed;
+  });
+  await Promise.all(starting);
+  return {
+    disposeAfterRenamesMs: disposed - start,
+    cancel500StartsMs: performance.now() - disposed,
+  };
+}
+
 async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'watcher-benchmark-'));
   for (let d = 0; d < 100; ++d) {
@@ -137,6 +164,10 @@ async function main() {
         1500,
         0,
       );
+      const cancelled = await cancellation(
+        bursts,
+        path.join(root, 'cancelled'),
+      );
       console.log(
         JSON.stringify({
           node: process.version,
@@ -152,6 +183,7 @@ async function main() {
           repeated,
           rotating,
           distinct,
+          cancelled,
         }),
       );
     } finally {

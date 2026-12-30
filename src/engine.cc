@@ -81,9 +81,17 @@ struct Engine::Delivery {
   std::unordered_map<Id, Pending> pending;
   std::unordered_map<Id, size_t> queuedInvalidations;
   std::unordered_set<Id> queuedGuards;
+  // Only the JS thread changes cancellation state, under mutex so the
+  // producer can consult it too. It outlives individual delivery batches.
+  std::unordered_set<Id> cancelled;
+  bool closing = false;
   size_t queuedEvents = 0;
   bool scheduled = false;
   std::atomic<bool> discarded{false};
+
+  bool suppressed(Id id) const {
+    return closing || cancelled.count(id);
+  }
 
   void clear() {
     messages.clear();
@@ -95,6 +103,19 @@ struct Engine::Delivery {
   }
 
   void overflow() {
+    // Disposing a source is constant time. Reclaim its undelivered batches
+    // here only if they would otherwise cost another source its coverage.
+    for (auto it = pending.begin(); it != pending.end();) {
+      if (cancelled.count(it->first)) {
+        queuedEvents -= it->second.count;
+        it = pending.erase(it);
+      } else ++it;
+    }
+    if (queuedEvents == MAX_QUEUED_EVENTS) invalidateBusiest();
+    compact();
+  }
+
+  void invalidateBusiest() {
     // Reclaim at least half the queue from the busiest sources. A build
     // storm should not force unrelated files to rebind and reread.
     std::vector<std::pair<size_t, Id>> sizes;
@@ -106,7 +127,9 @@ struct Engine::Delivery {
       queuedEvents -= count;
       if (queuedEvents <= MAX_QUEUED_EVENTS / 2) break;
     }
+  }
 
+  void compact() {
     // Compaction moves batches. Restart path coalescing for survivors
     // without dropping their queued events or carrying stale positions.
     for (auto& entry : pending) entry.second.earlier.clear();
@@ -117,6 +140,7 @@ struct Engine::Delivery {
     for (size_t i = 0; i < messages.size(); ++i) {
       auto& message = messages[i];
       if (message.type == "changes") {
+        if (cancelled.count(message.id)) continue;
         auto found = pending.find(message.id);
         if (found != pending.end()) found->second.lastBatch = out;
         else if (queuedInvalidations.emplace(message.id, out).second)
@@ -190,6 +214,12 @@ struct Engine::Delivery {
     napi_value receiver;
     if (napi_get_undefined(env, &receiver) != napi_ok) return;
     for (const auto& message : batch) {
+      // An earlier callback in this very batch may dispose another watch.
+      // Suppress it before allocating paths and event objects in V8.
+      if (message.type == "closed") {
+        std::lock_guard<std::mutex> lock(delivery.mutex);
+        delivery.cancelled.erase(message.id);
+      } else if (message.id && delivery.suppressed(message.id)) continue;
       // Check without allocating a JS object. Node can stop allowing JS before
       // cleanup hooks run, while the TSFN still supplies an env and callback.
       bool same;
@@ -220,7 +250,16 @@ Engine::Engine(Napi::Env env, Napi::Function fn) : delivery(std::make_shared<Del
   if (!startupError.empty()) { thread.join(); throw std::runtime_error(startupError); }
 }
 Engine::~Engine() { shutdown(true); }
+bool Engine::cancelled(Id id) const {
+  std::lock_guard<std::mutex> lock(delivery->mutex);
+  return delivery->discarded || delivery->suppressed(id);
+}
 void Engine::enqueue(Command command) {
+  if (command.type != Command::Watch) {
+    std::lock_guard<std::mutex> lock(delivery->mutex);
+    if (command.type == Command::Close) delivery->closing = true;
+    else delivery->cancelled.insert(command.source.id);
+  }
   // Wakeup handles are owned by the platform. Keep the final platform release
   // mutually exclusive with a producer queuing work and waking its thread.
   std::lock_guard<std::mutex> lock(commandsMutex);
@@ -228,7 +267,8 @@ void Engine::enqueue(Command command) {
   if (command.type == Command::Close && closeQueued) return;
   commands.push_back(std::move(command));
   if (commands.back().type == Command::Close) closeQueued = true;
-  platform->wake();
+  // The owner swaps the entire deque under this lock on every wakeup.
+  if (commands.size() == 1) platform->wake();
 }
 void Engine::shutdown(bool discard) {
   if (discard) {
@@ -268,7 +308,9 @@ void Engine::run() {
         else if (stopping) {
           error(command.source, "The filesystem engine is closed", "ERR_ENGINE_CLOSED");
           closed(command.source.id);
-        } else {
+        } else if (!cancelled(command.source.id)) {
+          // A skipped watch is acknowledged by the queued unwatch (even
+          // for an absent source) or by engineClosed during bulk shutdown.
           try { platform->add(command.source); }
           catch (const fs::filesystem_error& failure) {
             auto code = failure.code();
@@ -304,6 +346,7 @@ void Engine::emit(Message message) {
   auto& queue = *delivery;
   std::lock_guard<std::mutex> lock(queue.mutex);
   if (queue.discarded) return;
+  if (message.id && message.type != "closed" && queue.suppressed(message.id)) return;
   // Once a source is invalid, more activity adds no information until JS has
   // consumed the invalidation and started reconciliation. This also bounds a
   // sustained stream of kernel-overflow notifications while JS is stalled.

@@ -15,17 +15,35 @@ async function until(predicate, label) {
     await delay(10);
   }
 }
-function fixture(t) {
+function fixture(t, factory = createEngine) {
   const root = fs.mkdtempSync(
     path.join(fs.realpathSync(os.tmpdir()), 'lumine-watch-'),
   );
-  const engine = createEngine();
+  const engine = factory();
   t.after(async () => {
     await engine.close();
     fs.rmSync(root, {recursive: true, force: true});
   });
   return {root, engine};
 }
+
+function trackedFixture(t) {
+  // Count deliveries at the native boundary. The public wrapper also drops
+  // cancelled notifications, after they have already been materialized.
+  const {NativeEngine} = require('../build/Release/watcher.node');
+  const {createWrapper} = require('../wrapper');
+  const delivered = [];
+  class TrackedEngine extends NativeEngine {
+    constructor(callback) {
+      super((message) => {
+        delivered.push({id: message.id, type: message.type});
+        callback(message);
+      });
+    }
+  }
+  return {...fixture(t, createWrapper(TrackedEngine).createEngine), delivered};
+}
+
 function observe(engine, root, recursive = false) {
   const messages = [];
   const handle = engine.watchDirectory(root, {recursive}, (message) =>
@@ -373,29 +391,104 @@ test('dispose before readiness is synchronous, cancellable and idempotent', asyn
 });
 
 test('dispose suppresses already queued notifications and closed drains native work', async (t) => {
-  const {root, engine} = fixture(t);
+  const {root, engine, delivered} = trackedFixture(t);
   const watch = observe(engine, root);
   await watch.handle.ready;
+  delivered.length = 0;
   for (let i = 0; i < 100; ++i)
     fs.writeFileSync(path.join(root, `burst-${i}`), 'x');
   watch.handle.dispose();
   const count = watch.messages.length;
   await watch.handle.closed;
-  await delay(100);
   assert.equal(watch.messages.length, count);
+  assert.deepEqual(
+    delivered.map((message) => message.type),
+    ['closed'],
+  );
   fs.rmSync(root, {recursive: true});
   fs.mkdirSync(root);
 });
 
+test(
+  'disposing in the first callback suppresses the rest of the native batch',
+  {timeout: 15000},
+  async (t) => {
+    const {root, engine, delivered} = trackedFixture(t);
+    let writing = false;
+    const watch = engine.watchDirectory(root, {}, (message) => {
+      if (writing && message.type === 'changes') watch.dispose();
+    });
+    await watch.ready;
+    delivered.length = 0;
+    writing = true;
+    for (let i = 0; i < 600; ++i)
+      fs.writeFileSync(path.join(root, String(i)), 'x');
+    await watch.closed;
+    assert.deepEqual(
+      delivered.map((message) => message.type),
+      ['changes', 'closed'],
+    );
+  },
+);
+
+test(
+  'cancelled batches cannot evict a live subscription during overflow',
+  {timeout: 20000},
+  async (t) => {
+    const {root, engine, delivered} = trackedFixture(t);
+    const folders = ['retired', 'active'].map((name) => path.join(root, name));
+    for (const folder of folders) {
+      fs.mkdirSync(folder);
+      fs.writeFileSync(path.join(folder, 'a'), 'x');
+    }
+    const [retired, active] = folders.map((folder) => observe(engine, folder));
+    await Promise.all([retired.handle.ready, active.handle.ready]);
+    delivered.length = 0;
+    function renamePairs(directory, count) {
+      const a = path.join(directory, 'a'),
+        b = path.join(directory, 'b');
+      for (let i = 0; i < count; ++i) {
+        fs.renameSync(a, b);
+        fs.renameSync(b, a);
+      }
+    }
+    // 3000 + 5600 endpoints exceed the shared cap on Windows and Linux.
+    // The larger active stream still fits once the retired work is dropped.
+    renamePairs(folders[0], 750);
+    retired.handle.dispose();
+    renamePairs(folders[1], 1400);
+    const end = path.join(folders[1], 'end');
+    fs.writeFileSync(end, 'done');
+    await retired.handle.closed;
+    await until(
+      () =>
+        active.any(end) || active.messages.some((m) => m.type !== 'changes'),
+      'active subscription after cancellation',
+    );
+    assert.ok(active.any(end));
+    assert.ok(active.messages.every((m) => m.type === 'changes'));
+    assert.deepEqual(
+      delivered.filter((m) => m.id === 1).map((m) => m.type),
+      ['closed'],
+    );
+  },
+);
+
 test('engine close drains active and starting sources and rejects further work', async (t) => {
-  const {root, engine} = fixture(t);
+  const {root, engine, delivered} = trackedFixture(t);
   const first = observe(engine, root);
   await first.handle.ready;
+  delivered.length = 0;
+  fs.writeFileSync(path.join(root, 'pending'), 'x');
   const second = observe(engine, root, true);
   const closed = engine.close();
   assert.equal(engine.close(), closed);
   await closed;
   await Promise.all([first.handle.closed, second.handle.closed]);
+  assert.equal(delivered.at(-1)?.type, 'engineClosed');
+  assert.ok(
+    delivered.every(({type}) => type === 'closed' || type === 'engineClosed'),
+  );
   await assert.rejects(second.handle.ready, {name: 'AbortError'});
   assert.throws(() => observe(engine, root), {code: 'ERR_ENGINE_CLOSED'});
 });

@@ -44,6 +44,7 @@ public:
   Engine(Napi::Env env, Napi::Function callback);
   ~Engine();
   void enqueue(Command command);
+  bool cancelled(Id id) const;
   void emit(Message message);
   void ready(Id id);
   void closed(Id id);

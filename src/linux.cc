@@ -81,7 +81,11 @@ private:
     std::vector<fs::path> pending{root};
     std::vector<Event> discovered;
     int rootWatch = -1;
+    size_t visited = 0;
     while (!pending.empty()) {
+      // An unwatch can arrive while a cold tree or a moved-in subtree is
+      // being enumerated. The owner will detach any partial coverage.
+      if (engine.cancelled(sub.source.id)) return rootWatch;
       auto path = std::move(pending.back()); pending.pop_back();
       // An explicit root may resolve through a symlink. Traversed descendants
       // must remain directories even if replaced by a symlink during startup.
@@ -110,6 +114,7 @@ private:
         throw fs::filesystem_error("Cannot enumerate directory", path, error);
       }
       for (const fs::directory_iterator end; iterator != end; iterator.increment(error)) {
+        if (++visited % 256 == 0 && engine.cancelled(sub.source.id)) return rootWatch;
         const auto& entry = *iterator;
         auto status = entry.symlink_status(error);
         if (error) {
@@ -138,7 +143,7 @@ private:
     // queued. Keep the watches for the directories now found at this name.
     const auto directory = fs::u8path(path);
     bool occupied = attach(sub, directory, (mask & IN_MOVED_TO) != 0, &stale) >= 0;
-    if (stale.empty()) return;
+    if (stale.empty() || engine.cancelled(sub.source.id)) return;
 
     // RENAME_EXCHANGE can replace a directory with a file or a symlink.
     if (!occupied && (mask & (IN_DELETE | IN_MOVED_FROM))) {
@@ -157,7 +162,9 @@ private:
     try {
       // Move pairs can span pumps. Arm the whole source before notifying
       // clients, even if the remaining endpoints have yet to be processed.
-      if (attach(sub, fs::u8path(sub.source.path), false, &stale) != sub.rootWatch) {
+      const auto rootWatch = attach(sub, fs::u8path(sub.source.path), false, &stale);
+      if (engine.cancelled(id)) return;
+      if (rootWatch != sub.rootWatch) {
         engine.invalidate(id, "root-changed");
         remove(id);
         return;

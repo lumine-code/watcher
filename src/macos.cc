@@ -87,7 +87,10 @@ public:
       // stream is armed so delayed pre-subscription ItemModified flags can be
       // distinguished from a later write restoring the same size and mtime.
       // Recursive project streams never crawl their tree for this metadata.
+      size_t visited = 0;
       for (const auto& entry : fs::directory_iterator(canonical)) {
+        // The stream is held by sources until the pending unwatch or close.
+        if (visited++ % 256 == 0 && engine.cancelled(source.id)) return;
         struct stat status{};
         if (lstat(entry.path().c_str(), &status) == 0) {
           state.seen.emplace(utf8(fs::u8path(source.path) / entry.path().filename()), status);
@@ -302,6 +305,7 @@ private:
   void process(Subscription& sub, size_t count, char** paths, const FSEventStreamEventFlags flags[]) {
     std::vector<Event> events;
     for (size_t i = 0; i < count; ++i) {
+      if (i % 256 == 0 && engine.cancelled(sub.source.id)) return;
       // Loss/root flags precede shallow filtering: dropped events may name '/'.
       if (flags[i] & (kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagUnmount)) {
         engine.invalidate(sub.source.id, "root-changed"); pendingClose.insert(sub.source.id); return;

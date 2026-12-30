@@ -48,6 +48,8 @@ await engine.close();
 
 `ready` resolves after the OS source is armed. `dispose()` is synchronous and idempotent, suppresses queued delivery immediately, and rejects unresolved readiness with `AbortError`. `closed` resolves after native resources and pending callbacks have been released. `engine.close()` cancels all sources, waits for native cleanup and is idempotent. Explicitly close each engine when its owner is destroyed.
 
+Cancellation skips pending registrations and stops queued notifications before converting them to JavaScript objects. This also applies when a callback disposes a watch during delivery. Linux directory traversal and macOS metadata scans check for cancellation while enumerating entries.
+
 The callback receives `{type: 'changes', events: [{action, path}]}`, with actions `created`, `updated`, and `deleted`; `{type: 'invalidate', reason}`; or `{type: 'error', error: {message, code, path, backend}}`. Notifications describe observed activity and may coalesce; they are not a complete transaction history. Rename is represented by activity at the old and new names. A consumer must reread current state after invalidation. An inotify kernel overflow closes affected sources so their owner can rebuild descriptor coverage; terminal native errors also close their source.
 
 On Linux, replacing a watched descendant directory may emit `directory-replaced` after recursive coverage is restored. Reread the source tree to account for descendants whose individual changes may be missing. Inotify may miss changes made by another client on a network filesystem even when the local watch is ready.
@@ -64,7 +66,7 @@ The editor service can request `{recursive: false, guard: true}` for directory m
 
 ## Building
 
-Run `npm ci`, `npm test`, and `npm run lint`. The CI matrix builds and tests Node.js 24 on Windows, macOS and Linux. `npm run benchmark` reports readiness, close latency, idle CPU, memory and event latency on a synthetic tree. It also measures callbacks and drain time after synchronous writes to one file, rotating writes to 300 files and the creation of 1500 distinct files. Counts include a final marker file. `node scripts/stress-windows.js --iterations 20` exercises teardown while notifications are in flight.
+Run `npm ci`, `npm test`, and `npm run lint`. The CI matrix builds and tests Node.js 24 on Windows, macOS and Linux. `npm run benchmark` reports readiness, close latency, idle CPU, memory and event latency on a synthetic tree. It also measures callbacks and drain time after synchronous writes to one file, rotating writes to 300 files and the creation of 1500 distinct files. Counts include a final marker file. Cancellation measurements cover disposal after 3000 renames and cancelling 500 watches during startup. `node scripts/stress-windows.js --iterations 20` exercises teardown while notifications are in flight.
 
 ## Contributing
 
