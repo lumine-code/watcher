@@ -4,11 +4,13 @@ const os = require('node:os');
 const path = require('node:path');
 const {createEngine} = require('..');
 
-async function burst(engine, directory, writes, sameFile) {
+async function burst(engine, directory, writes, existingFiles) {
   fs.mkdirSync(directory);
-  const file = path.join(directory, 'current');
+  const files = Array.from({length: existingFiles}, (_, index) =>
+    path.join(directory, 'current-' + index),
+  );
   const end = path.join(directory, 'end');
-  fs.writeFileSync(file, 'original');
+  for (const file of files) fs.writeFileSync(file, 'original');
   const done = Promise.withResolvers();
   let callbacks = 0,
     events = 0,
@@ -40,7 +42,7 @@ async function burst(engine, directory, writes, sameFile) {
     // Keep JS occupied while the OS and the native thread collect work.
     // Measure delivery separately from the cost of the synchronous writes.
     for (let i = 0; i < writes; ++i) {
-      if (sameFile) fs.appendFileSync(file, 'x');
+      if (files.length) fs.appendFileSync(files[i % files.length], 'x');
       else fs.writeFileSync(path.join(directory, String(i)), 'x');
     }
     fs.writeFileSync(end, '');
@@ -49,6 +51,7 @@ async function burst(engine, directory, writes, sameFile) {
     await done.promise;
     return {
       writes,
+      existingFiles,
       callbacks,
       events,
       hints,
@@ -120,13 +123,19 @@ async function main() {
         bursts,
         path.join(root, 'repeated'),
         2000,
-        true,
+        1,
+      );
+      const rotating = await burst(
+        bursts,
+        path.join(root, 'rotating'),
+        4500,
+        300,
       );
       const distinct = await burst(
         bursts,
         path.join(root, 'distinct'),
         1500,
-        false,
+        0,
       );
       console.log(
         JSON.stringify({
@@ -141,6 +150,7 @@ async function main() {
           latencyP50Ms: latency[10],
           latencyP95Ms: latency[19],
           repeated,
+          rotating,
           distinct,
         }),
       );

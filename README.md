@@ -54,7 +54,7 @@ On Linux, replacing a watched descendant directory may emit `directory-replaced`
 
 An updated event may also carry `contentChanged: true`, a hint to reread content even when size and modification time were restored. On macOS a permissions change coalesced with a retained modification flag can conservatively carry this hint too; access-time-only reads with stable status metadata do not. Consumers must compare the reread content before acting on a content hint.
 
-The native delivery queue holds at most 8192 change events and one thread-safe-function wakeup. It batches adjacent events from one source in groups of up to 256 without waiting for more activity. Consecutive updates to the same path within a subscription share one pending event and retain any content hint, even when other watches report the same write. Creation, deletion and rename activity stays ordered.
+The native delivery queue holds at most 8192 change events and one thread-safe-function wakeup. It batches adjacent events from one source in groups of up to 256 without waiting for more activity. Within a subscription, repeated updates to a path share the first pending event and retain any content hint, even when other files change between writes. Creation, deletion and rename activity stays ordered and starts a fresh group of updates.
 
 On queue overflow, the engine replaces pending changes from the busiest subscriptions with one invalidation each until at least half the queue is free. Other subscriptions keep their changes. Lifecycle messages survive overflow. If the native source loses coverage before delivery, the pending invalidation reports that loss in place of queue overflow.
 
@@ -64,7 +64,7 @@ The editor service can request `{recursive: false, guard: true}` for directory m
 
 ## Building
 
-Run `npm ci`, `npm test`, and `npm run lint`. The CI matrix builds and tests Node.js 24 on Windows, macOS and Linux. `npm run benchmark` reports readiness, close latency, idle CPU, memory and event latency on a synthetic tree. It also measures callbacks and drain time after synchronous writes to one file and to many distinct files. Counts include a final marker file. `node scripts/stress-windows.js --iterations 20` exercises teardown while notifications are in flight.
+Run `npm ci`, `npm test`, and `npm run lint`. The CI matrix builds and tests Node.js 24 on Windows, macOS and Linux. `npm run benchmark` reports readiness, close latency, idle CPU, memory and event latency on a synthetic tree. It also measures callbacks and drain time after synchronous writes to one file, rotating writes to 300 files and the creation of 1500 distinct files. Counts include a final marker file. `node scripts/stress-windows.js --iterations 20` exercises teardown while notifications are in flight.
 
 ## Contributing
 

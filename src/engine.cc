@@ -69,8 +69,12 @@ bool reportException(napi_env env) {
 
 struct Engine::Delivery {
   struct Pending {
+    struct Position { size_t batch, event; };
     size_t count = 0;
     size_t lastBatch = 0;
+    // Index earlier paths in the current run of updates. The newest update
+    // is already at the tail, so a single hot file needs no index entries.
+    std::unordered_map<std::string, Position> earlier;
   };
   std::mutex mutex;
   std::deque<Message> messages;
@@ -103,6 +107,10 @@ struct Engine::Delivery {
       if (queuedEvents <= MAX_QUEUED_EVENTS / 2) break;
     }
 
+    // Compaction moves batches. Restart path coalescing for survivors
+    // without dropping their queued events or carrying stale positions.
+    for (auto& entry : pending) entry.second.earlier.clear();
+
     // Keep lifecycle order and replace each lost source at its first batch.
     // Rebuild surviving indices as we compact the deque.
     size_t out = 0;
@@ -121,17 +129,35 @@ struct Engine::Delivery {
     messages.resize(out);
   }
 
+  bool mergeUpdate(Pending& source, const Event& event) {
+    if (!source.count) return false;
+    auto& batch = messages[source.lastBatch].events;
+    auto& last = batch.back();
+    if (last.action != "updated") return false;
+    if (last.path == event.path) {
+      last.contentChanged |= event.contentChanged;
+      return true;
+    }
+
+    auto found = source.earlier.find(event.path);
+    if (found != source.earlier.end()) {
+      const auto& position = found->second;
+      messages[position.batch].events[position.event].contentChanged |= event.contentChanged;
+      return true;
+    }
+    source.earlier.emplace(last.path, Pending::Position{source.lastBatch, batch.size() - 1});
+    return false;
+  }
+
   void appendChanges(Id id, std::vector<Event>& events) {
     auto& source = pending[id];
     for (auto& event : events) {
-      // Overlapping watches interleave notifications for the same write.
-      // Fold only consecutive updates within this subscription.
-      if (source.count && event.action == "updated") {
-        auto& last = messages[source.lastBatch].events.back();
-        if (last.action == "updated" && last.path == event.path) {
-          last.contentChanged |= event.contentChanged;
-          continue;
-        }
+      if (event.action == "updated") {
+        if (mergeUpdate(source, event)) continue;
+      } else if (!source.earlier.empty()) {
+        // A rename or replacement can change the identity of an entire
+        // subtree. Never carry an update hint across a membership change.
+        source.earlier.clear();
       }
       if (queuedEvents == MAX_QUEUED_EVENTS) {
         overflow();

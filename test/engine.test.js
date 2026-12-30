@@ -75,9 +75,11 @@ test(
   async (t) => {
     const {root, engine} = fixture(t);
     const file = path.join(root, 'current');
+    const neighbor = path.join(root, 'neighbor');
     const old = path.join(root, 'previous');
     const sentinel = path.join(root, 'end');
     fs.writeFileSync(file, 'before');
+    fs.writeFileSync(neighbor, 'before');
     const watch = observe(engine, root);
     await watch.handle.ready;
 
@@ -85,6 +87,7 @@ test(
     // following the write must not erase the Linux content hint.
     for (let i = 0; i < 128; ++i) fs.appendFileSync(file, 'x');
     fs.utimesSync(file, 1000, 1000);
+    fs.appendFileSync(neighbor, 'x');
     fs.renameSync(file, old);
     fs.writeFileSync(file, 'after');
     fs.writeFileSync(sentinel, '');
@@ -92,7 +95,13 @@ test(
     const events = watch.messages.flatMap((message) => message.events);
     const moved = events.findIndex((event) => event.action === 'deleted');
     assert.ok(moved > 0);
-    assert.ok(events.slice(0, moved).some((event) => event.contentChanged));
+    for (const target of [file, neighbor]) {
+      assert.ok(
+        events
+          .slice(0, moved)
+          .some((event) => event.path === target && event.contentChanged),
+      );
+    }
     assert.deepEqual(events.slice(moved, moved + 3), [
       {action: 'deleted', path: file},
       {action: 'created', path: old},
@@ -109,6 +118,47 @@ test(
         if (previous.action === 'updated' && events[i].action === 'updated')
           assert.notEqual(previous.path, events[i].path);
       }
+    }
+  },
+);
+
+test(
+  'rotating writes retain each path and content hint across batches and overlapping watches',
+  {skip: process.platform === 'darwin', timeout: 20000},
+  async (t) => {
+    const {root, engine} = fixture(t);
+    const files = Array.from({length: 300}, (_, i) =>
+      path.join(root, 'log-' + i),
+    );
+    for (const file of files) fs.writeFileSync(file, 'before');
+    const watches = [observe(engine, root), observe(engine, root, true)];
+    await Promise.all(watches.map(({handle}) => handle.ready));
+    // Exceed one 256-event batch before revisiting a path. On Linux the
+    // metadata-only notification must acquire a content hint on the next pass.
+    for (const file of files) fs.utimesSync(file, 1000, 1000);
+    for (let i = 0; i < 15; ++i) {
+      for (const file of files) fs.appendFileSync(file, 'x');
+    }
+    const end = path.join(root, 'complete');
+    fs.writeFileSync(end, '');
+    for (const watch of watches) {
+      await until(
+        () =>
+          watch.any(end) || watch.messages.some((m) => m.type !== 'changes'),
+        'rotating writes',
+      );
+      assert.ok(
+        watch.messages.every((m) => m.type === 'changes'),
+        'no invalidation',
+      );
+      const events = watch.messages.flatMap((m) => m.events);
+      const hints = new Set(
+        events
+          .filter((e) => e.path !== end && e.contentChanged)
+          .map((e) => e.path),
+      );
+      assert.deepEqual(hints, new Set(files));
+      assert.ok(events.length < 15 * files.length, 'repeated writes coalesced');
     }
   },
 );
@@ -724,17 +774,27 @@ test(
     const {root, engine} = fixture(t);
     const settings = path.join(root, 'settings');
     fs.mkdirSync(settings);
+    const first = path.join(settings, 'first');
+    const neighbor = path.join(settings, 'neighbor');
+    const second = path.join(settings, 'second');
+    fs.writeFileSync(first, 'x');
+    fs.writeFileSync(neighbor, 'x');
     const quiet = observe(engine, settings);
     const watches = [observe(engine, root), observe(engine, root)];
     await quiet.handle.ready;
     await Promise.all(watches.map((watch) => watch.handle.ready));
-    const first = path.join(settings, 'first');
-    const second = path.join(settings, 'second');
-    fs.writeFileSync(first, 'x');
     // Both create and write notifications accumulate while JS cannot drain the
     // native queue. macOS may coalesce writes; exceed the cap with distinct paths.
-    for (let i = 0; i < 10000; ++i)
+    for (let i = 0; i < 10000; ++i) {
       fs.writeFileSync(path.join(root, `burst-${i}`), 'x');
+      if (i === 512) {
+        // Put two updates behind batches which will be removed. Revisiting
+        // the first path must not use a position from before compaction.
+        fs.utimesSync(first, 1000, 1000);
+        fs.appendFileSync(neighbor, 'x');
+      }
+    }
+    fs.appendFileSync(first, 'y');
     fs.writeFileSync(second, 'y');
     // Lifecycle acknowledgements survive replacement of queued changes with
     // invalidations, including a source armed while those messages are pending.
@@ -744,7 +804,7 @@ test(
     await starting.handle.closed;
     await until(
       () =>
-        (quiet.any(first) && quiet.any(second)) ||
+        (quiet.any(first) && quiet.any(neighbor) && quiet.any(second)) ||
         quiet.messages.some((m) => m.type !== 'changes'),
       'small subscription across the overflow',
     );
@@ -758,7 +818,16 @@ test(
         quiet.messages.every((m) => m.type === 'changes'),
         'unrelated source remained valid',
       );
-      assert.ok(quiet.any(first) && quiet.any(second));
+      assert.ok(quiet.any(first) && quiet.any(neighbor) && quiet.any(second));
+      if (process.platform !== 'darwin') {
+        assert.ok(
+          quiet.messages.some(({events}) =>
+            events.some(
+              (event) => event.path === first && event.contentChanged,
+            ),
+          ),
+        );
+      }
     }
     for (const watch of watches) {
       await until(
