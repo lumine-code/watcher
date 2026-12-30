@@ -240,8 +240,13 @@ async function main() {
     const stableMissing = application.watchFile(
       path.join(profile, 'missing-config'),
     );
-    const tree = application.watchDirectory(root, {recursive: true});
-    await Promise.all([stable.ready, stableMissing.ready, tree.ready]);
+    // Establish the existing-file baseline before the recursive stream can
+    // replay a retained creation flag. Keep the missing-parent cases outside
+    // this tree: a covering recursive source would replace their vnode guards.
+    await Promise.all([stable.ready, stableMissing.ready]);
+    const treeRoot = path.join(root, 'profile');
+    const tree = application.watchDirectory(treeRoot, {recursive: true});
+    await tree.ready;
     // Saving through a temporary file must not make an open document
     // disappear and reappear. Check the events exposed by both subscriptions.
     const saved = [];
@@ -249,7 +254,7 @@ async function main() {
     const temporary = path.join(profile, 'next');
     // Each subscription keeps its own root spelling. On macOS the fixed
     // file may start with /var while the tree starts with /private/var.
-    const treeConfig = path.join(root, 'profile', 'config');
+    const treeConfig = path.join(treeRoot, 'config');
     stable.onDidChange((batch) => saved.push(...batch));
     tree.onDidChange((batch) => {
       entries.push(...batch.filter((event) => event.path === treeConfig));
@@ -293,6 +298,8 @@ async function main() {
         () => events.some((event) => event.action === 'created'),
         `iteration ${iteration} missing-parent creation`,
       );
+      if (!realChild && platform === 'darwin')
+        assert.ok(createdDuringClose, 'creation ran inside the guard handoff');
       onGuardClose = null;
       fs.renameSync(file, `${file}.moved`);
       await until(
