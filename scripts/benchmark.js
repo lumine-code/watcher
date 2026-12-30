@@ -120,10 +120,12 @@ async function main() {
     const idleStart = process.cpuUsage();
     await new Promise((resolve) => setTimeout(resolve, 2000));
     const idle = process.cpuUsage(idleStart);
+    // Measure through delivery, with the first write outside the warm sample.
+    // Keep the synchronous write cost for the slowest sample separately.
     const latency = [];
-    for (let i = 0; i < 20; ++i) {
-      const file = path.join(root, `latency-${i}`),
-        start = performance.now();
+    for (let i = 0; i <= 100; ++i) {
+      const file = path.join(root, `latency-${i}`);
+      let start, writeMs;
       await new Promise((resolve, reject) => {
         const timer = setTimeout(
           () => reject(new Error('Event delivery timed out')),
@@ -133,17 +135,22 @@ async function main() {
           clearTimeout(timer);
           resolve();
         });
+        start = performance.now();
         fs.writeFileSync(file, 'x');
+        writeMs = performance.now() - start;
       });
-      latency.push(performance.now() - start);
+      latency.push({totalMs: performance.now() - start, writeMs});
     }
     const closeStart = performance.now();
     watch.dispose();
     await watch.closed;
     await engine.close();
-    latency.sort((a, b) => a - b);
     const closeMs = performance.now() - closeStart;
     const rssDelta = process.memoryUsage().rss - rss;
+    const cold = latency.shift();
+    latency.sort((a, b) => a.totalMs - b.totalMs);
+    const middle = latency.length / 2;
+    const worst = latency.at(-1);
     const bursts = createEngine();
     try {
       const repeated = await burst(
@@ -178,8 +185,13 @@ async function main() {
           closeMs,
           rssDelta,
           idleCpuMs: (idle.user + idle.system) / 1000,
-          latencyP50Ms: latency[10],
-          latencyP95Ms: latency[19],
+          firstLatencyMs: cold.totalMs,
+          latencySamples: latency.length,
+          latencyP50Ms:
+            (latency[middle - 1].totalMs + latency[middle].totalMs) / 2,
+          latencyP95Ms: latency[Math.ceil(0.95 * latency.length) - 1].totalMs,
+          latencyMaxMs: worst.totalMs,
+          writeAtMaxLatencyMs: worst.writeMs,
           repeated,
           rotating,
           distinct,
